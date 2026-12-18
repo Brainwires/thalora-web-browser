@@ -46,3 +46,7 @@ pub use web_search::{SearchResult, SearchResults, perform_search};
 pub use protocols::McpResponse;
 #[cfg(feature = "core")]
 pub use protocols::McpServer;
+
+// Native WebRTC host facade (rtci 1.1 + rtci-host 0.8 + ThaloraNetGate)
+#[cfg(feature = "webrtc")]
+pub use thalora_webrtc as webrtc;
