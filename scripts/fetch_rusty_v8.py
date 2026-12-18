@@ -172,8 +172,10 @@ def download(url, dest, attempts=6):
 
 def seed_static_lib(target, archive, seed_dir):
   """Unpack the verified `archive` (.a.gz / .lib.gz) to where the `v8`
-  crate's build script links it from: <seed_dir>/gn_out/obj/<lib>. Written
-  to a temporary name first, so a failure leaves no partial library."""
+  crate's build script links it from: <seed_dir>/gn_out/obj/<lib> and
+  <seed_dir>/build/gn_out/obj/<lib> (Cargo 1.99+ fine-grained build-dir
+  places OUT_DIR one level deeper under <seed_dir>/build/v8/<hash>/out).
+  Written to a temporary name first, so a failure leaves no partial library."""
   name = "rusty_v8.lib" if "windows" in target else "librusty_v8.a"
   obj = os.path.join(seed_dir, "gn_out", "obj")
   os.makedirs(obj, exist_ok=True)
@@ -187,7 +189,19 @@ def seed_static_lib(target, archive, seed_dir):
       os.remove(part)
     raise Failure(f"cannot unpack {archive} into {obj}: {error}")
   os.replace(part, path)
-  return path
+
+  build_obj = os.path.join(seed_dir, "build", "gn_out", "obj")
+  os.makedirs(build_obj, exist_ok=True)
+  build_path = os.path.join(build_obj, name)
+  build_part = build_path + ".part"
+  if os.path.exists(build_part):
+    os.remove(build_part)
+  try:
+    os.link(path, build_part)
+  except OSError:
+    shutil.copy2(path, build_part)
+  os.replace(build_part, build_path)
+  return f"{path} (+ {build_path})"
 
 
 def fetch(target, dest, source_dir=None, manifest_text=None, lock_text=None,
