@@ -1,1 +1,5 @@
-{"text": ["Ada Lovelace", "First programmer", "Follow Grace Hopper", "Katherine Johnson"], "min_refs": 3}
+{
+  "known_failing": "thalora-dom / deno_web_page do not yet implement customElements and Shadow DOM (Phase 1.1)",
+  "text": ["Ada Lovelace", "First programmer", "Follow Grace Hopper", "Katherine Johnson"],
+  "min_refs": 3
+}

@@ -1,1 +1,6 @@
-{"text": ["Mooring found", "3 items added"], "absent": ["No activity"], "min_refs": 0}
+{
+  "known_failing": "V8 deno_web_page does not yet wire MutationObserver delivery from thalora-dom mutation records",
+  "text": ["Mooring found", "3 items added"],
+  "absent": ["No activity"],
+  "min_refs": 0
+}

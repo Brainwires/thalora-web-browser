@@ -12,136 +12,104 @@ when a phase lands or a decision changes.
   page-visible may reveal that an agent is driving.
 - **Non-goal: Chromium, CEF or Blink**, in any form. Using them would give
   up the reason the project exists.
-- Pure-Rust where it is mature (style, layout, paint, networking); V8 for
+- Pure-Rust where it is mature (DOM, style, layout, paint, networking); V8 for
   JavaScript, because no Rust engine can run real-world SPA bundles at
   usable speed.
 
 ## Today
 
-**There is no JavaScript engine in the tree.** Boa and `thalora-browser-apis`
-(the Web APIs and DOM arena bound to it) were deleted on 2026-11-23, ahead of
-V8 being wired in, together with the page-WebAssembly runtime (wasmtime), the
-async `webrtc` crate and the media backends that only served those APIs.
-Until V8 lands, Thalora is a static-HTML browser:
+Thalora runs a live, engine-neutral arena DOM (`crates/thalora-dom`) paired with
+V8 page JavaScript via the Brainwires deno fork (`deno_web_page` / `deno_core`
+0.413 / `rusty_v8` `156.0.0+denext.6`):
 
 ```
-MCP tool ─▶ BrowserThread (per session) ─▶ HeadlessWebBrowser
-                                             ├─ reqwest fetch, cookies, SSRF guard,
-                                             │    CSP/HSTS/SRI header handling
-                                             ├─ current_content: the fetched HTML
-                                             └─ filled_values: form values typed by the agent
-snapshot / page text / readability / a11y / screenshot ─▶ parse current_content
+MCP tool (stdio or authenticated Streamable HTTP/SSE)
+  └─▶ BrowserThread (per session, spawned from V8 root thread)
+        └─▶ HeadlessWebBrowser
+              ├─ reqwest fetch, cookies, SSRF guard, CSP/HSTS/SRI/mixed-content
+              ├─ PageDom ─▶ deno_web_page::PageRuntime (V8) + thalora_dom::Document
+              └─ NodeId-backed RefTable + incremental snapshot diffs (diff: true)
+snapshot / page text / a11y ─▶ read live thalora_dom::Document directly
+layout / screenshot / readability ─▶ legacy scraper path (Phase 1 replacement)
 ```
 
-- Navigation fetches the page and its stylesheets and stops there; `<script>`
-  elements are not executed (`wait_for_js` is accepted and ignored).
-- Interaction is the native default action worked out from the HTML
-  (`src/engine/browser/navigation/forms.rs`): typed values are remembered per
-  field name and sent on submit, submit buttons submit their form, links
-  navigate, checkboxes and radio buttons change state, Enter submits.
-  No events are dispatched.
-- Everything that needs script fails with the error in
-  `engine::JS_UNAVAILABLE` ("JavaScript execution is unavailable: the Boa
-  engine was removed; V8 support is in progress"): `cdp_runtime_evaluate`,
-  `browser_eval`, `browser_console_messages`, `browser_hover`,
-  `browser_scroll`, other key presses, and clicks on elements without a
-  default action. The tools stay registered so the tool list is stable.
-- `BrowserThread` (one OS thread per browser) is kept: a V8 isolate is as
-  thread-bound as the Boa heap was.
+- **Live DOM + V8 scripts:** Classic scripts (inline, external, `defer`, `async`),
+  promises (`evaluate_json_async`), timers, `fetch`, `WebSocket`, CORS, opaque
+  network errors, trusted clicks, watchdog timeouts (10 s) and per-page heap
+  limits (512 MiB) are live. Static mode (`THALORA_JS=0`) remains available.
+- **Agent snapshots:** `browser_snapshot` issues generation-checked `NodeId`-backed
+  refs (surviving sibling insertion and catching detachment) and supports
+  incremental diffs (`diff: true`).
+- **HTTP MCP transport:** Loopback-by-default (`127.0.0.1:8080`), DNS-rebinding
+  `Host` check, cross-origin `Origin` rejection, constant-time bearer auth
+  (`THALORA_MCP_TOKEN`), SSE (`GET /mcp`, `Accept: text/event-stream`), and
+  session teardown (`DELETE /mcp`).
 
-Main problems:
+Remaining architectural gaps:
 
-- **No JavaScript**, so client-rendered pages show only their static shell.
-- **Hand-rolled CSS.** The cascade in `src/engine/renderer/css/` ignores
-  `!important` and declaration order; layout (Taffy) has no incremental
-  relayout.
-- **Untrusted input.** There is no event dispatch at all yet; trusted input
-  comes with hit testing (phase 6).
-- **No desktop UI.** The Avalonia GUI was removed; the desktop UI moves to
-  GPUI ([GPUI_PLAN.md](GPUI_PLAN.md)).
+- **Hand-rolled CSS & placeholder paint.** `src/engine/renderer/` still re-parses
+  HTML via `scraper`, uses a hand-rolled CSS cascade (`lightningcss` + string
+  hacks), Taffy 0.5, and a `tiny-skia` placeholder painter (no real `<img>`/`<svg>`
+  paint, no hit-testing, no incremental relayout). Moving to Stylo + Taffy/Parley
+  + Display List is Phase 1.
+- **V8 web-platform gaps.** ES modules (`<script type="module">`), Rust↔V8 cookie
+  and URL sync, dynamic `<script>` insertion hook, V8 startup snapshots, Shadow
+  DOM, `<iframe>`s, and WebIDL-generated bindings.
+- **Single-process execution with V8 sandbox off.** Multi-process OS sandboxing
+  (Seatbelt / Landlock+seccomp / AppContainer) is Phase 2 — required before
+  exposing the human desktop shell to untrusted sites.
+- **No desktop UI yet.** Avalonia was removed; the GPUI desktop shell + live
+  Human↔AI co-browsing is Phase 3 ([GPUI_PLAN.md](GPUI_PLAN.md)).
 
 ## Target
 
 ```
-              ┌──────────── BrowserThread (one per browser/tab) ─────────────┐
- MCP tools ──▶│  V8 isolate (deno_core)  ◀─bindings─▶  DomTree (single source)│
- GUI input ──▶│        │ HTML event loop: tasks → microtasks → render steps    │
- CDP endpoint │        ▼                                  │ dirty marks        │
-              │  Stylo (cascade, invalidation) → Taffy+Parley (layout) → Vello │
-              └───────────────┬──────────────────────────────┬───────────────┘
-                     snapshot/a11y/text read DOM+layout     frames (RGBA / GPU)
-                     directly (no HTML re-parse)            → GUI shell, screenshots
+ Host Process (Trusted: GPUI Chrome, Vault, Profile DB, MCP/CDP, thalora-net)
+   ▲   ▲
+   │   └── IPC: Nav / Trusted Input / Queries ↔ Display Lists / Snapshots / Events
+   ▼
+ Sandboxed Page Process (Per Site-Instance: Seatbelt / Landlock / AppContainer)
+   ┌───────────────────────────────────────────────────────────────────────┐
+   │  V8 isolate (deno_web_page) ◀─WebIDL─▶ thalora-dom (live, Shadow,    │
+   │        │ HTML event loop               mutation journal, dirty bits)  │
+   │        ▼                                          │                   │
+   │  Stylo (cascade) → Taffy+Parley (layout) → DisplayList + Hit-Testing │
+   └───────────────────────────────────────────────────────────────────────┘
 ```
 
-New crates:
+Workspace crates (existing + planned):
 
-| Crate | Purpose |
-|---|---|
-| `engines/thalora-dom` | Engine-neutral DOM: tree, events and dispatch, mutation journal, ranges, tree walkers, form-control state |
-| `engines/thalora-net` | fetch/XHR/WebSocket/EventSource, CORS/CSP/SSRF, cookies, module fetching |
-| `engines/thalora-render` | Stylo + Taffy + Parley + Vello, hit testing, screenshots |
-| `engines/thalora-webidl` | Vendored WebIDL, Chrome member-order overlay, codegen to V8 templates and engine-neutral `*Impl` traits |
-| `engines/thalora-v8` | deno_core runtime, generated bindings, HTML event loop, isolated worlds for agent scripts, inspector |
-
-Principles:
-
-- Logic lives in engine-neutral crates; JS bindings are generated, not
-  hand-written.
-- A page sees an API only if it is real, or if a **fingerprint profile**
-  (`profiles/chrome-<ver>.toml`) explicitly declares it. Silent fakes (for
-  example no-op WebGL) are detectable and get deleted.
-- No phase lands without measurement: WPT, the page corpus, the fingerprint
-  diff and reftests.
+| Crate | Status | Purpose |
+|---|---|---|
+| `crates/thalora-dom` | **Live** | Engine-neutral arena DOM: html5ever parse/serialize, `selectors` matching, mutation records, `NodeId` refs (adding Shadow DOM + dirty bits) |
+| `crates/thalora-webrtc` | **In progress** | Native `rtci` WebRTC integration with SSRF `NetGate` |
+| `crates/thalora-render` | Planned (P1) | Stylo + Taffy + Parley + retained Display List + hit-testing + headless raster/SoM |
+| `crates/thalora-net` | Planned (P2) | Disk HTTP cache, encrypted profile store, cookies, downloads, real TLS/H2 fingerprint control |
+| `crates/thalora-sandbox` | Planned (P2) | Multi-process page worker + OS confinement (Seatbelt / Landlock+seccomp / AppContainer) |
+| `crates/thalora-gpui` | Planned (P3) | GPUI desktop shell, WebViewport `Element`, AccessKit a11y, live Human↔AI co-browsing + HITL |
+| `crates/thalora-cdp` | Planned (P4) | Real CDP WebSocket endpoint (Playwright, Puppeteer, DevTools) |
+| `crates/thalora-webidl` | Planned (P4) | Vendored WebIDL + Chrome overlay codegen for zero-drift JS fingerprint |
 
 ## Phases
 
 | Phase | Content | Exit criterion |
 |---|---|---|
-| 0 | Cleanup (wasm target, mock CDP, regex transpiler, AI memory → vault only, stale docs) and baselines (WPT runner, interactive corpus, fingerprint dump/diff) | Baselines recorded; CI reports them |
-| 1 | `thalora-dom`; every reader uses the live tree; `selectors` crate matching; mutation journal and dirty bits; NodeId-backed snapshot refs; real `PageEngine` trait | Stale-after-click corpus pages pass; no HTML re-parse on snapshot or extraction paths |
-| 2 | Spikes: deno_core cleanliness; blitz-dom vs `DomTree`; wrapper lifetime; event loop | Written decisions here |
-| 3 | `thalora-render`: Stylo, Taffy + Parley, Vello; hit testing, geometry APIs, real `getComputedStyle`; screenshots from the real pipeline | Reftests above baseline |
-| 4 | `thalora-v8` + `thalora-webidl`, ported in tiers T0–T3; fingerprint profile. (Boa is already gone, so there is no side-by-side run; the last Boa results are the committed baselines) | V8 ≥ the Boa baseline on every tracked WPT directory, ≥98% corpus parity, clean fingerprint diff |
-| 5 | GPUI desktop shell over Rust-painted frames ([GPUI_PLAN.md](GPUI_PLAN.md)); one session host; humans can watch or take over agent sessions | Human sees the same pixels as `browser_screenshot` and can hand back |
-| 6 | Trusted input through hit testing; incremental snapshot diffs; real CDP WebSocket endpoint; encrypted session persistence | Playwright can drive Thalora with no page-visible automation signal |
-| 7 | Long tail (WebGL/WebGPU on wgpu, Web Audio, media, WebRTC with an IP policy, service workers). Deleting Boa and `thalora-browser-apis` was done early, on 2026-11-23 | — |
+| **0** | V8 stabilization & security hygiene: HTTP MCP auth/DNS-rebinding/SSE, `NodeId` + diffed snapshots, ES modules, Rust↔V8 cookie & URL sync, V8 startup snapshot, restored V8 CI baselines | V8 corpus/WPT/fingerprint green in CI; ES-module SPAs work; hardened HTTP MCP |
+| **1** | `thalora-render`: Stylo + Taffy + Parley + Display List + hit-testing on live `thalora-dom`; Shadow DOM; remove `scraper`/`kuchikiki`; real CSSOM geometry APIs; unified trusted input | Visual reftests green; layout-aware snapshots & SoM; zero synthetic `isTrusted: false` input hacks |
+| **2** | `thalora-net` (disk cache, persistent profiles, downloads, TLS/H2 fingerprint) + `thalora-sandbox` (OS-confined multi-process renderers, OOPIF `<iframe>`s) | Page worker crash/compromise isolated from host & vault; cross-origin iframes work |
+| **3** | `crates/thalora-gpui` desktop shell (tabs, omnibox, reader mode, vault UI, IME, AccessKit) + shared live UX/AX sessions + invisible agent chrome overlays + HITL handoff | Daily-driver 60fps GPUI browser; seamless Human↔AI handoff with zero DOM leakage |
+| **4** | `thalora-cdp` WebSocket server, `thalora-webidl` codegen, IndexedDB/Service Workers/Canvas+WebGPU/Media, cross-platform packaging & notarization | Playwright drives Thalora undetectably; packaged macOS/Win/Linux releases |
 
 ## Decisions log
 
-- 2026-10-15: V8 via deno_core (bare `v8` as a fallback if deno_core leaks
-  Deno-isms to pages). Boa is frozen: build fixes only.
-- 2026-10-15: No Chromium/CEF, permanently.
-- 2026-10-15: The wasm (web-sys) build target is dropped. wasmtime for page
-  WebAssembly stays.
-- 2026-10-15: AI memory is reduced to the credential vault and
-  `browser_fill_credential`. The vault lives on the real filesystem; the
-  page-facing `vfs` is in-memory and must not hold host state.
-- 2026-10-15: The mock CDP domains are removed; `cdp_runtime_evaluate` stays
-  until the real CDP endpoint (phase 6) replaces it.
-- 2026-10-15: The GUI stays Avalonia, reduced to a shell that shows frames
-  painted by Rust. *Superseded 2026-11-23:* the Avalonia GUI is removed and
-  the desktop UI moves to GPUI; see [GPUI_PLAN.md](GPUI_PLAN.md).
-- 2026-11-23: Boa is deleted now rather than in phase 7, together with
-  `thalora-browser-apis`, wasmtime (page WebAssembly needs a JS engine), the
-  async `webrtc` crate (WebRTC returns through the deno fork's `ext/webrtc`)
-  and the `wasm-debug` MCP tools. This leaves `thalora` without JavaScript
-  execution until V8 (the Brainwires deno fork, through `deno_core`) is wired
-  in. Tools that need script stay registered and return a clear error. This
-  supersedes "wasmtime for page WebAssembly stays" above.
-- Pending (phase 2): deno_core vs bare v8; `DomTree` vs blitz-dom as the
-  tree type under `thalora-dom`.
+- 2026-10-15: V8 via Brainwires deno fork (`deno_core`); no Chromium/CEF permanently; wasm (`web-sys`) target dropped; AI memory reduced to encrypted credential vault; mock CDP domains removed.
+- 2026-11-23: Avalonia GUI removed in favor of GPUI ([GPUI_PLAN.md](GPUI_PLAN.md)). Boa, `thalora-browser-apis`, `wasmtime`, and legacy async `webrtc` removed; V8 (`deno_web_page`) + `thalora-dom` accepted ([A3_V8_DESIGN.md](A3_V8_DESIGN.md)).
+- 2026-11-23: Because `deno_v8` builds with the V8 sandbox off, untrusted page JS must run in OS-sandboxed page processes (Phase 2) before shipping the human desktop shell or Denext A5 integration.
 
 ## Measurement
-
-These all measure the JavaScript engine, so none of them runs in CI while
-there is none; the committed results are the last Boa baselines and the tools
-return with V8.
 
 | Tool | What it measures |
 |---|---|
 | `cargo xtask wpt` | web-platform-tests testharness results per directory, against a pinned WPT commit |
 | `cargo test --test mcp_tests corpus -- --ignored` | Page corpus through the real MCP binary, including interactive `steps`; writes `tests/corpus/scoreboard.json` with `THALORA_CORPUS_WRITE=1` |
 | `cargo xtask fingerprint-dump` / `fingerprint-diff` | Global-object shape (descriptors, `toString`, enumeration order) against a Chrome reference dump |
-
-Real-site recordings (HAR replay) are deferred: replaying HTTPS sites
-deterministically needs a local MITM proxy design first.
