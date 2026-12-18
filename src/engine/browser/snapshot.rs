@@ -14,11 +14,14 @@
 //! - link "About" -> /about [ref=e5]
 //! ```
 //!
-//! Refs resolve to an exact structural CSS selector, so action tools can take
-//! a `ref` instead of a hand-written selector. A ref stays the same across
-//! snapshots while the page content is unchanged, and becomes stale (an
-//! error, never a wrong element) once the page navigates or its content is
-//! replaced.
+//! Refs are backed by generation-checked [`NodeId`]s in the live
+//! `thalora_dom::Document`. A ref stays attached to the exact same DOM node
+//! across snapshots even when siblings are inserted or reordered, and becomes
+//! stale (`stale_ref`, never silently resolving to a different element) when
+//! the node is detached or the page navigates.
+//!
+//! Pass `diff: true` in [`SnapshotOptions`] to receive only the lines added or
+//! removed since the previous snapshot of the same page and scope.
 
 use super::accessibility::{
     attr_map, compute_accessible_name, heading_level, implicit_role, text_of,
@@ -67,6 +70,8 @@ const TEXT_TAGS: &[&str] = &[
 
 const MAX_NAME_CHARS: usize = 100;
 const MAX_TEXT_CHARS: usize = 160;
+/// Upper bound on DP table cells (`prev_mid * curr_mid`) for exact LCS diffing.
+const MAX_LCS_CELLS: usize = 250_000;
 
 /// Options for [`build_snapshot`].
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +80,9 @@ pub struct SnapshotOptions {
     pub max_tokens: usize,
     /// Only list interactive elements (no headings, landmarks or text).
     pub interactive_only: bool,
+    /// Return only changes since the previous snapshot of the same page and scope.
+    /// Falls back to a full snapshot if no prior baseline exists.
+    pub diff: bool,
 }
 
 impl Default for SnapshotOptions {
@@ -82,34 +90,47 @@ impl Default for SnapshotOptions {
         Self {
             max_tokens: 4000,
             interactive_only: false,
+            diff: false,
         }
     }
 }
 
-/// A rendered snapshot.
+/// A rendered snapshot (full or incremental diff).
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub text: String,
-    /// Interactive elements included in `text`.
+    /// Interactive elements present in the current snapshot view.
     pub ref_count: usize,
-    /// Whether lines were dropped to fit the budget.
+    /// Whether lines were dropped to fit `max_tokens`.
     pub truncated: bool,
+    /// True when `text` is an incremental diff against the previous snapshot.
+    pub is_diff: bool,
+    /// True when `is_diff` is true and nothing changed since the previous snapshot.
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone)]
 struct RefTarget {
-    selector: String,
+    node: NodeId,
     tag: String,
 }
 
-/// Refs issued for one version of a page.
+#[derive(Debug, Clone)]
+struct LastSnapshot {
+    root: NodeId,
+    interactive_only: bool,
+    lines: Vec<String>,
+}
+
+/// Refs and diff baseline issued for one version of a page.
 #[derive(Debug, Default, Clone)]
 pub struct RefTable {
     /// Page version the refs belong to (see `PageDom::version_key`).
     page: Option<String>,
-    by_path: HashMap<String, String>,
+    by_node: HashMap<NodeId, String>,
     by_ref: HashMap<String, RefTarget>,
     next: u32,
+    last_snapshot: Option<LastSnapshot>,
 }
 
 impl RefTable {
@@ -123,28 +144,27 @@ impl RefTable {
         }
     }
 
-    fn ref_for(&mut self, path: &str, tag: &str) -> String {
-        if let Some(existing) = self.by_path.get(path) {
+    fn ref_for(&mut self, node: NodeId, tag: &str) -> String {
+        if let Some(existing) = self.by_node.get(&node) {
             return existing.clone();
         }
         self.next += 1;
         let r = format!("e{}", self.next);
-        self.by_path.insert(path.to_string(), r.clone());
+        self.by_node.insert(node, r.clone());
         self.by_ref.insert(
             r.clone(),
             RefTarget {
-                selector: path.to_string(),
+                node,
                 tag: tag.to_string(),
             },
         );
         r
     }
 
-    /// Resolve `r` to a CSS selector for the page version `page` with
-    /// document `doc`. Fails with a `stale_ref` message if the ref wasn't
-    /// issued for this page version or no longer matches an element of the
-    /// same type.
-    pub fn resolve(&self, page: &str, r: &str, doc: &Document) -> Result<String, String> {
+    /// Resolve `r` to its live [`NodeId`] for page version `page` in `doc`.
+    /// Fails with a `stale_ref` message if the ref wasn't issued for this page
+    /// version, the node was detached/freed, or its tag no longer matches.
+    pub fn resolve_node(&self, page: &str, r: &str, doc: &Document) -> Result<NodeId, String> {
         let stale = || {
             format!(
                 "stale_ref: '{r}' is not a ref on the current page (the page changed or the \
@@ -155,13 +175,21 @@ impl RefTable {
             return Err(stale());
         }
         let target = self.by_ref.get(r).ok_or_else(stale)?;
-        let found = doc
-            .query_selector(doc.document(), &target.selector)
-            .map_err(|_| stale())?;
-        match found.and_then(|el| doc.as_element(el)) {
-            Some(el) if **el.local_name() == *target.tag => Ok(target.selector.clone()),
+        if !doc.is_connected(target.node).unwrap_or(false) {
+            return Err(stale());
+        }
+        match doc.as_element(target.node) {
+            Some(el) if **el.local_name() == *target.tag => Ok(target.node),
             _ => Err(stale()),
         }
+    }
+
+    /// Resolve `r` to a current structural CSS selector for the live element in
+    /// `doc`. Because refs are backed by [`NodeId`], the returned selector
+    /// reflects the element's *current* position even after sibling insertions.
+    pub fn resolve(&self, page: &str, r: &str, doc: &Document) -> Result<String, String> {
+        let node = self.resolve_node(page, r, doc)?;
+        Ok(css_path(doc, node))
     }
 }
 
@@ -216,13 +244,54 @@ pub fn build_snapshot_with_state(
             .ok_or_else(|| "focus element not found".to_string())?,
         None => match doc.document_element() {
             Some(root) => root,
-            None => return Ok(render(Vec::new(), options.max_tokens.saturating_mul(4))),
+            None => {
+                return Ok(Snapshot {
+                    text: String::new(),
+                    ref_count: 0,
+                    truncated: false,
+                    is_diff: false,
+                    unchanged: false,
+                });
+            }
         },
     };
 
+    build_snapshot_from_root(doc, root, table, options, live)
+}
+
+fn build_snapshot_from_root(
+    doc: &Document,
+    root: NodeId,
+    table: &mut RefTable,
+    options: SnapshotOptions,
+    live: &LiveForms,
+) -> Result<Snapshot, String> {
     let mut lines = Vec::new();
     walk(root, doc, 0, table, options, live, &mut lines);
-    Ok(render(lines, options.max_tokens.saturating_mul(4)))
+
+    let max_chars = options.max_tokens.saturating_mul(4);
+    let (rendered_lines, full_snapshot) = render_lines(lines, max_chars);
+
+    let previous = table.last_snapshot.replace(LastSnapshot {
+        root,
+        interactive_only: options.interactive_only,
+        lines: rendered_lines.clone(),
+    });
+
+    if options.diff
+        && let Some(prev) = previous
+        && prev.root == root
+        && prev.interactive_only == options.interactive_only
+    {
+        return Ok(render_diff(
+            &prev.lines,
+            &rendered_lines,
+            full_snapshot.ref_count,
+            max_chars,
+        ));
+    }
+
+    Ok(full_snapshot)
 }
 
 fn walk(
@@ -265,7 +334,7 @@ fn walk(
         }
         line.push_str(&describe(tag, &attrs, doc, el, live));
         if interactive {
-            let r = table.ref_for(&css_path(doc, el), tag);
+            let r = table.ref_for(el, tag);
             line.push_str(&format!(" [ref={r}]"));
         }
         lines.push(Line {
@@ -502,8 +571,9 @@ fn css_path(doc: &Document, el: NodeId) -> String {
 }
 
 /// Join lines within `max_chars`, dropping text, then structure, then
-/// trailing interactive lines if needed.
-fn render(mut lines: Vec<Line>, max_chars: usize) -> Snapshot {
+/// trailing interactive lines if needed. Returns the formatted lines and the
+/// rendered full [`Snapshot`].
+fn render_lines(mut lines: Vec<Line>, max_chars: usize) -> (Vec<String>, Snapshot) {
     let size =
         |lines: &[Line]| -> usize { lines.iter().map(|l| l.depth * 2 + l.text.len() + 1).sum() };
     let mut truncated = false;
@@ -533,10 +603,14 @@ fn render(mut lines: Vec<Line>, max_chars: usize) -> Snapshot {
         .filter(|l| l.kind == LineKind::Interactive)
         .count();
 
+    let formatted: Vec<String> = lines
+        .iter()
+        .map(|line| format!("{}{}", "  ".repeat(line.depth), line.text))
+        .collect();
+
     let mut text = String::new();
-    for line in &lines {
-        text.push_str(&"  ".repeat(line.depth));
-        text.push_str(&line.text);
+    for line in &formatted {
+        text.push_str(line);
         text.push('\n');
     }
     if dropped > 0 {
@@ -547,10 +621,174 @@ fn render(mut lines: Vec<Line>, max_chars: usize) -> Snapshot {
     } else if truncated {
         text.push_str("… some text and structure omitted to fit max_tokens\n");
     }
+    let snapshot = Snapshot {
+        text,
+        ref_count,
+        truncated,
+        is_diff: false,
+        unchanged: false,
+    };
+    (formatted, snapshot)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+/// Compute a minimal line-level diff between `prev` and `curr`, trimming
+/// identical prefix/suffix lines first and using LCS on the remaining span.
+fn compute_diff<'a>(prev: &'a [String], curr: &'a [String]) -> Vec<DiffOp<'a>> {
+    let mut prefix = 0;
+    while prefix < prev.len() && prefix < curr.len() && prev[prefix] == curr[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < prev.len() - prefix
+        && suffix < curr.len() - prefix
+        && prev[prev.len() - 1 - suffix] == curr[curr.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let prev_mid = &prev[prefix..prev.len() - suffix];
+    let curr_mid = &curr[prefix..curr.len() - suffix];
+
+    let mut ops = Vec::with_capacity(prev.len().max(curr.len()));
+    for line in &prev[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    if !prev_mid.is_empty()
+        && !curr_mid.is_empty()
+        && prev_mid.len() * curr_mid.len() <= MAX_LCS_CELLS
+    {
+        let n = prev_mid.len();
+        let m = curr_mid.len();
+        let mut dp = vec![0u32; (n + 1) * (m + 1)];
+        let idx = |i: usize, j: usize| i * (m + 1) + j;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[idx(i, j)] = if prev_mid[i] == curr_mid[j] {
+                    dp[idx(i + 1, j + 1)] + 1
+                } else {
+                    dp[idx(i + 1, j)].max(dp[idx(i, j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if prev_mid[i] == curr_mid[j] {
+                ops.push(DiffOp::Equal(&prev_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[idx(i + 1, j)] >= dp[idx(i, j + 1)] {
+                ops.push(DiffOp::Remove(&prev_mid[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Add(&curr_mid[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(DiffOp::Remove(&prev_mid[i]));
+            i += 1;
+        }
+        while j < m {
+            ops.push(DiffOp::Add(&curr_mid[j]));
+            j += 1;
+        }
+    } else {
+        for line in prev_mid {
+            ops.push(DiffOp::Remove(line));
+        }
+        for line in curr_mid {
+            ops.push(DiffOp::Add(line));
+        }
+    }
+
+    for line in &prev[prev.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    ops
+}
+
+/// Render a compact incremental diff with 1 line of unchanged context around
+/// each changed hunk.
+fn render_diff(prev: &[String], curr: &[String], ref_count: usize, max_chars: usize) -> Snapshot {
+    if prev == curr {
+        return Snapshot {
+            text: "(no changes since last snapshot)\n".to_string(),
+            ref_count,
+            truncated: false,
+            is_diff: true,
+            unchanged: true,
+        };
+    }
+
+    let ops = compute_diff(prev, curr);
+    let mut keep = vec![false; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        if !matches!(op, DiffOp::Equal(_)) {
+            keep[i] = true;
+            if i > 0 {
+                keep[i - 1] = true;
+            }
+            if i + 1 < ops.len() {
+                keep[i + 1] = true;
+            }
+        }
+    }
+
+    let mut text = String::new();
+    let mut truncated = false;
+    let mut prev_emitted = false;
+    let mut skipped_gap = false;
+
+    for (i, op) in ops.iter().enumerate() {
+        if !keep[i] {
+            if prev_emitted {
+                skipped_gap = true;
+            }
+            continue;
+        }
+        if skipped_gap {
+            if text.len() + 4 > max_chars {
+                truncated = true;
+                break;
+            }
+            text.push_str("...\n");
+            skipped_gap = false;
+        }
+        let line = match op {
+            DiffOp::Equal(s) => format!("  {s}\n"),
+            DiffOp::Remove(s) => format!("- {s}\n"),
+            DiffOp::Add(s) => format!("+ {s}\n"),
+        };
+        if text.len() + line.len() > max_chars && !text.is_empty() {
+            truncated = true;
+            break;
+        }
+        text.push_str(&line);
+        prev_emitted = true;
+    }
+
+    if truncated {
+        text.push_str(
+            "… diff truncated to fit max_tokens (request full snapshot with diff: false)\n",
+        );
+    }
+
     Snapshot {
         text,
         ref_count,
         truncated,
+        is_diff: true,
+        unchanged: false,
     }
 }
 
@@ -567,8 +805,8 @@ impl super::HeadlessWebBrowser {
             return Err(anyhow::anyhow!("No page loaded. Navigate to a page first."));
         }
         let page = self.page.version_key();
-        let focus = match focus_ref {
-            Some(r) => Some(self.resolve_ref(r)?),
+        let focus_node = match focus_ref {
+            Some(r) => Some(self.resolve_ref_node(r)?),
             None => None,
         };
         // On a page running JavaScript, values and checkedness are state of
@@ -577,8 +815,32 @@ impl super::HeadlessWebBrowser {
         let refs = &mut self.snapshot_refs;
         self.page
             .with_doc(|doc| {
-                build_snapshot_with_state(doc, &page, refs, options, focus.as_deref(), &live)
+                refs.enter_page(&page);
+                let root = match focus_node {
+                    Some(node) => node,
+                    None => match doc.document_element() {
+                        Some(root) => root,
+                        None => {
+                            return Ok(Snapshot {
+                                text: String::new(),
+                                ref_count: 0,
+                                truncated: false,
+                                is_diff: false,
+                                unchanged: false,
+                            });
+                        }
+                    },
+                };
+                build_snapshot_from_root(doc, root, refs, options, &live)
             })
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Resolve a ref from [`snapshot`](Self::snapshot) to its live [`NodeId`].
+    pub fn resolve_ref_node(&self, r: &str) -> anyhow::Result<NodeId> {
+        let page = self.page.version_key();
+        self.page
+            .with_doc(|doc| self.snapshot_refs.resolve_node(&page, r, doc))
             .map_err(|e| anyhow::anyhow!(e))
     }
 
@@ -657,6 +919,8 @@ mod tests {
         assert!(text.contains("\n  - textbox \"Username\""), "{text}");
         assert_eq!(s.ref_count, 7, "{text}");
         assert!(!s.truncated);
+        assert!(!s.is_diff);
+        assert!(!s.unchanged);
     }
 
     #[test]
@@ -681,6 +945,54 @@ mod tests {
     }
 
     #[test]
+    fn node_id_refs_survive_sibling_insertion_and_detect_detachment() {
+        let mut doc =
+            Document::parse_html(r#"<div id="box"><button id="save">Save</button></div>"#);
+        let mut table = RefTable::default();
+        let first =
+            build_snapshot(&doc, "page-1", &mut table, SnapshotOptions::default(), None).unwrap();
+        let line = first.text.lines().find(|l| l.contains("Save")).unwrap();
+        let save_ref = line.rsplit("[ref=").next().unwrap().trim_end_matches(']');
+        let save_node = doc.get_element_by_id("save").unwrap();
+
+        // Insert a new button *before* #save — its nth-child index shifts from 1 to 2
+        let box_node = doc.get_element_by_id("box").unwrap();
+        let cancel = doc.create_element("button").unwrap();
+        doc.set_attribute(cancel, "id", "cancel").unwrap();
+        doc.set_text_content(cancel, "Cancel").unwrap();
+        doc.insert_before(box_node, cancel, Some(save_node))
+            .unwrap();
+
+        // Resolving save_ref still points directly to #save (never aliased to #cancel)
+        assert_eq!(
+            table.resolve_node("page-1", save_ref, &doc).unwrap(),
+            save_node
+        );
+        let updated_selector = table.resolve("page-1", save_ref, &doc).unwrap();
+        assert_eq!(
+            doc.query_selector(doc.document(), &updated_selector)
+                .unwrap(),
+            Some(save_node)
+        );
+
+        // Next snapshot keeps the exact same ref for #save and issues a new ref for #cancel
+        let second =
+            build_snapshot(&doc, "page-1", &mut table, SnapshotOptions::default(), None).unwrap();
+        assert!(
+            second
+                .text
+                .contains(&format!("button \"Save\" [ref={save_ref}]")),
+            "{}",
+            second.text
+        );
+
+        // Detaching #save makes save_ref stale immediately
+        doc.remove(save_node).unwrap();
+        let err = table.resolve("page-1", save_ref, &doc).unwrap_err();
+        assert!(err.starts_with("stale_ref"), "{err}");
+    }
+
+    #[test]
     fn refs_from_another_page_version_are_stale() {
         let mut table = RefTable::default();
         snap(&mut table, SnapshotOptions::default());
@@ -689,6 +1001,54 @@ mod tests {
         assert!(err.starts_with("stale_ref"), "{err}");
         let err = table.resolve("page-1", "e999", &doc).unwrap_err();
         assert!(err.starts_with("stale_ref"), "{err}");
+    }
+
+    #[test]
+    fn diff_mode_returns_full_first_then_unchanged_then_minimal_delta() {
+        let mut doc = Document::parse_html(
+            r#"<h1>Shop</h1>
+               <p>Items in cart</p>
+               <p id="qty">Quantity: 1</p>
+               <button id="inc">Add</button>
+               <a href="/help">Help</a>"#,
+        );
+        let mut table = RefTable::default();
+        let diff_opts = SnapshotOptions {
+            diff: true,
+            ..SnapshotOptions::default()
+        };
+
+        // First call with diff: true has no baseline → full snapshot
+        let first = build_snapshot(&doc, "page-1", &mut table, diff_opts, None).unwrap();
+        assert!(!first.is_diff);
+        assert!(!first.unchanged);
+        assert!(first.text.contains("Quantity: 1"), "{}", first.text);
+
+        // Second call with no mutations → unchanged diff
+        let unchanged = build_snapshot(&doc, "page-1", &mut table, diff_opts, None).unwrap();
+        assert!(unchanged.is_diff);
+        assert!(unchanged.unchanged);
+        assert!(unchanged.text.contains("no changes"), "{}", unchanged.text);
+
+        // Mutate just #qty → compact delta containing only the changed line + context
+        let qty = doc.get_element_by_id("qty").unwrap();
+        doc.set_text_content(qty, "Quantity: 2").unwrap();
+        let delta = build_snapshot(&doc, "page-1", &mut table, diff_opts, None).unwrap();
+        assert!(delta.is_diff);
+        assert!(!delta.unchanged);
+        assert!(
+            delta.text.contains("- - text \"Quantity: 1\""),
+            "{}",
+            delta.text
+        );
+        assert!(
+            delta.text.contains("+ - text \"Quantity: 2\""),
+            "{}",
+            delta.text
+        );
+        // Unrelated lines far from the change are omitted
+        assert!(!delta.text.contains("heading \"Shop\""), "{}", delta.text);
+        assert!(!delta.text.contains("link \"Help\""), "{}", delta.text);
     }
 
     #[test]
@@ -747,6 +1107,7 @@ mod tests {
             SnapshotOptions {
                 max_tokens: 80,
                 interactive_only: false,
+                diff: false,
             },
         );
         assert!(s.truncated, "{}", s.text);

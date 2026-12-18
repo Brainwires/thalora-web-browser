@@ -51,6 +51,10 @@ pub(crate) fn get_session_tool_definitions() -> Vec<Value> {
                     "focus_ref": {
                         "type": "string",
                         "description": "Only snapshot the subtree of this ref"
+                    },
+                    "diff": {
+                        "type": "boolean",
+                        "description": "Return only changes since the previous snapshot of the same page and scope (default false; falls back to full snapshot if no prior baseline exists)"
                     }
                 }
             }
