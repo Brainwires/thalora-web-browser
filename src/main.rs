@@ -1,30 +1,16 @@
-#![allow(dead_code)]
-#![allow(unused_variables)]
-#![allow(unused_imports)]
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::panic;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-// Core modules organized by functionality
-pub mod engine;
-pub mod features;
-pub mod protocols;
+use thalora::{engine, protocols};
 
 use protocols::mcp_server::McpServer;
 
 /// Global flag to signal shutdown
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Check if shutdown was requested
-pub fn is_shutdown_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
-}
-
 /// Request shutdown
-pub fn request_shutdown() {
+fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
@@ -98,13 +84,23 @@ enum Commands {
         #[arg(long = "transport", default_value = "stdio")]
         transport: String,
 
-        /// Host to bind to (HTTP transport only)
-        #[arg(long = "host", default_value = "0.0.0.0")]
+        /// Host to bind to (HTTP transport only; defaults to loopback 127.0.0.1)
+        #[arg(long = "host", default_value = "127.0.0.1")]
         host: String,
 
         /// Port to listen on (HTTP transport only)
         #[arg(long = "port", default_value_t = 8080u16)]
         port: u16,
+
+        /// Bearer token required on HTTP MCP requests (or set THALORA_MCP_TOKEN;
+        /// required for non-loopback binds unless --allow-insecure-remote is set)
+        #[arg(long = "auth-token")]
+        auth_token: Option<String>,
+
+        /// Explicitly allow binding HTTP transport to a non-loopback address without
+        /// bearer authentication (or set THALORA_ALLOW_INSECURE_HTTP=1)
+        #[arg(long = "allow-insecure-remote")]
+        allow_insecure_remote: bool,
     },
     /// Run as browser session process
     Session {
@@ -190,6 +186,8 @@ async fn main() -> Result<()> {
             transport,
             host,
             port,
+            auth_token,
+            allow_insecure_remote,
         }) => {
             // Run as MCP server with specified mode
             // SAFETY: This is called at program startup before any threads are spawned
@@ -211,8 +209,21 @@ async fn main() -> Result<()> {
             if transport == "http" {
                 #[cfg(feature = "http-transport")]
                 {
+                    let mut config =
+                        protocols::mcp_server::http_transport::HttpTransportConfig::from_env(
+                            host, port,
+                        );
+                    if let Some(token) = auth_token
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                    {
+                        config.auth_token = Some(token);
+                    }
+                    if allow_insecure_remote {
+                        config.allow_insecure_remote = true;
+                    }
                     tokio::select! {
-                        result = protocols::mcp_server::http_transport::run_http_transport(host, port) => result,
+                        result = protocols::mcp_server::http_transport::run_http_transport_with_config(config) => result,
                         _ = shutdown_signal => {
                             eprintln!("🛑 MCP Server received shutdown signal");
                             Ok(())
@@ -271,8 +282,6 @@ async fn main() -> Result<()> {
 
 /// Set up signal handlers for graceful shutdown
 async fn setup_signal_handler() {
-    use tokio::signal;
-
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -298,7 +307,7 @@ async fn setup_signal_handler() {
     #[cfg(not(unix))]
     {
         // On non-Unix systems, just wait for Ctrl+C
-        signal::ctrl_c()
+        tokio::signal::ctrl_c()
             .await
             .expect("Failed to set up Ctrl+C handler");
         eprintln!("📡 Received Ctrl+C");
@@ -324,7 +333,7 @@ async fn run_browser_session(
     struct BrowserSessionHandler {
         session_id: String,
         browser: BrowserThread,
-        persistent: bool,
+        _persistent: bool,
     }
 
     impl BrowserSessionHandler {
@@ -335,7 +344,7 @@ async fn run_browser_session(
             Ok(Self {
                 session_id,
                 browser,
-                persistent,
+                _persistent: persistent,
             })
         }
 
