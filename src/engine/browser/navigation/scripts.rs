@@ -164,8 +164,8 @@ fn describe_script(doc: &Document, node: NodeId) -> Option<PageScript> {
     })
 }
 
-/// A classic script that passed the checks: its name (the URL it came
-/// from) and source.
+/// A script (classic or ES module) that passed the checks: its name (the URL
+/// it came from) and source.
 struct RunnableScript {
     node: NodeId,
     name: String,
@@ -173,6 +173,7 @@ struct RunnableScript {
     /// gets an `error` event).
     source: Option<String>,
     external: bool,
+    is_module: bool,
     phase: Phase,
 }
 
@@ -277,19 +278,68 @@ impl super::super::HeadlessWebBrowser {
         self.run_page_scripts(url, budget).await
     }
 
+    /// Push non-HttpOnly cookies matching `page_url` from `self.cookie_store`
+    /// into the page's `document.cookie` view.
+    fn sync_cookies_to_page(&mut self, page_url: &str) {
+        let Ok(parsed) = url::Url::parse(page_url) else {
+            return;
+        };
+        let header = match self.cookie_store.lock() {
+            Ok(store) => store
+                .matches(&parsed)
+                .iter()
+                .filter(|c| !c.http_only().unwrap_or(false))
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(_) => String::new(),
+        };
+        if let Some(js) = self.page.js() {
+            js.set_cookies(header);
+        }
+    }
+
+    /// Persist any `document.cookie = ...` assignments written by page scripts
+    /// back into `self.cookie_store`.
+    pub(super) fn sync_cookies_from_page(&mut self) {
+        let Some(page_url) = self.get_current_url() else {
+            return;
+        };
+        let Ok(parsed) = url::Url::parse(&page_url) else {
+            return;
+        };
+        let written = match self.page.js() {
+            Some(js) => js.take_set_cookies(),
+            None => return,
+        };
+        if written.is_empty() {
+            return;
+        }
+        if let Ok(mut store) = self.cookie_store.lock() {
+            for cookie_str in written {
+                let _ = store.parse(&cookie_str, &parsed);
+            }
+        }
+    }
+
     /// Fetch and run the scripts of the page that was just loaded, fire the
     /// lifecycle events and let the page settle. Returns whether any script
     /// ran.
     async fn run_page_scripts(&mut self, page_url: &str, idle_budget: Duration) -> bool {
+        self.sync_cookies_to_page(page_url);
         let scripts = self.take_new_scripts();
         let runnable = self.prepare_scripts(page_url, scripts).await;
         let started = Instant::now();
         let mut ran = 0usize;
 
-        let run_phase = |browser: &mut Self, phase: Phase, ran: &mut usize| -> bool {
+        let mut alive = true;
+        for phase in [Phase::Blocking, Phase::Deferred] {
+            if !alive {
+                break;
+            }
             for script in runnable.iter().filter(|script| script.phase == phase) {
                 if started.elapsed() > PAGE_SCRIPTS_DEADLINE {
-                    browser.page.push_console(
+                    self.page.push_console(
                         "error",
                         format!(
                             "The page's scripts ran longer than {} s; {} was not started",
@@ -299,29 +349,40 @@ impl super::super::HeadlessWebBrowser {
                     );
                     continue;
                 }
-                *ran += usize::from(script.source.is_some());
-                if !browser.run_prepared_script(script) {
-                    return false;
+                ran += usize::from(script.source.is_some());
+                if !self.run_prepared_script(script).await {
+                    alive = false;
+                    break;
                 }
             }
-            true
-        };
-
-        // Each step only if the page's JavaScript is still alive
-        let alive = run_phase(self, Phase::Blocking, &mut ran)
-            && run_phase(self, Phase::Deferred, &mut ran)
-            && {
-                ran += self.run_inserted_scripts().await;
-                self.lifecycle("DOMContentLoaded", JsPage::fire_dom_content_loaded)
+        }
+        if alive {
+            ran += self.run_inserted_scripts().await;
+            alive = self.lifecycle("DOMContentLoaded", JsPage::fire_dom_content_loaded);
+        }
+        if alive {
+            for script in runnable
+                .iter()
+                .filter(|script| script.phase == Phase::Async)
+            {
+                if started.elapsed() > PAGE_SCRIPTS_DEADLINE {
+                    continue;
+                }
+                ran += usize::from(script.source.is_some());
+                if !self.run_prepared_script(script).await {
+                    alive = false;
+                    break;
+                }
             }
-            && run_phase(self, Phase::Async, &mut ran)
-            && {
-                ran += self.run_inserted_scripts().await;
-                self.lifecycle("load", JsPage::fire_load)
-            };
+        }
+        if alive {
+            ran += self.run_inserted_scripts().await;
+            alive = self.lifecycle("load", JsPage::fire_load);
+        }
         if alive {
             self.settle(idle_budget).await;
         }
+        self.sync_cookies_from_page();
         tracing::debug!(
             "page scripts: {} ran in {} ms for {}",
             ran,
@@ -376,7 +437,7 @@ impl super::super::HeadlessWebBrowser {
             };
             for script in self.prepare_scripts(&page_url, scripts).await {
                 ran += usize::from(script.source.is_some());
-                if !self.run_prepared_script(&script) {
+                if !self.run_prepared_script(&script).await {
                     return ran;
                 }
             }
@@ -384,12 +445,18 @@ impl super::super::HeadlessWebBrowser {
         ran
     }
 
-    /// Run a prepared script, then fire `load` at its element if it is
-    /// external (`error` if it could not be loaded). `false` means the
-    /// page's JavaScript is finished.
-    fn run_prepared_script(&mut self, script: &RunnableScript) -> bool {
+    /// Run a prepared script (classic or ES module), then fire `load` at its
+    /// element if it is external (`error` if it could not be loaded). `false`
+    /// means the page's JavaScript is finished.
+    async fn run_prepared_script(&mut self, script: &RunnableScript) -> bool {
         let alive = match &script.source {
-            Some(source) => self.run_script(&script.name, source.clone()),
+            Some(source) if script.is_module => {
+                self.run_module_script(script.node, &script.name, source.clone())
+                    .await
+            }
+            Some(source) => {
+                self.run_script_for_node(Some(script.node), &script.name, source.clone())
+            }
             None => true,
         };
         if alive && script.external {
@@ -414,14 +481,12 @@ impl super::super::HeadlessWebBrowser {
         alive
     }
 
-    /// Run one script of the page. An exception or a timeout is reported on
-    /// the page's console and the page goes on; `false` means the page's
-    /// JavaScript is finished (out of memory).
-    fn run_script(&mut self, name: &str, source: String) -> bool {
+    /// Run one classic script of the page with `document.currentScript` set.
+    fn run_script_for_node(&mut self, node: Option<NodeId>, name: &str, source: String) -> bool {
         let Some(js) = self.page.js() else {
             return false;
         };
-        let result = js.execute_script(name, source);
+        let result = js.execute_script_for_node(node, name, source);
         self.page.collect_js_output();
         match result {
             Ok(()) => true,
@@ -436,6 +501,68 @@ impl super::super::HeadlessWebBrowser {
             }
             Err(error) => {
                 self.page.push_console("error", format!("{error} ({name})"));
+                error != JsError::OutOfMemory
+            }
+        }
+    }
+
+    /// Run an ES module script (`<script type="module">`), preloading any
+    /// statically imported sibling URLs through Thalora's script fetcher first.
+    async fn run_module_script(&mut self, node: NodeId, name: &str, source: String) -> bool {
+        let base_url = self
+            .get_current_url()
+            .unwrap_or_else(|| "https://about.blank/".to_string());
+        let specifier = if url::Url::parse(name).is_ok() && !name.is_empty() && name != base_url {
+            name.to_string()
+        } else {
+            let mut u = url::Url::parse(&base_url)
+                .unwrap_or_else(|_| url::Url::parse("https://about.blank/").unwrap());
+            u.set_fragment(Some(&format!("inline-module-{}", node.index())));
+            u.to_string()
+        };
+
+        if let Ok(re) =
+            regex::Regex::new(r#"(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]"#)
+        {
+            let mut dep_urls = Vec::new();
+            for cap in re.captures_iter(&source) {
+                if let Some(m) = cap.get(1)
+                    && let Ok(dep_url) = self.resolve_script_url(&specifier, m.as_str())
+                    && (dep_url.starts_with("http://") || dep_url.starts_with("https://"))
+                {
+                    dep_urls.push(dep_url);
+                }
+            }
+            for dep_url in dep_urls {
+                if let Ok(dep_src) = fetch_script_source(self.client.clone(), dep_url.clone()).await
+                    && let Some(js) = self.page.js()
+                {
+                    js.add_module_source(&dep_url, dep_src);
+                }
+            }
+        }
+
+        let Some(js) = self.page.js() else {
+            return false;
+        };
+        let result = js
+            .execute_module(&specifier, source, EVALUATE_AWAIT_BUDGET)
+            .await;
+        self.page.collect_js_output();
+        match result {
+            Ok(()) => true,
+            Err(JsError::Exception(message)) => {
+                let text = if message.starts_with("Uncaught") {
+                    message
+                } else {
+                    format!("Uncaught {message}")
+                };
+                self.page.push_console("error", text);
+                true
+            }
+            Err(error) => {
+                self.page
+                    .push_console("error", format!("{error} ({specifier})"));
                 error != JsError::OutOfMemory
             }
         }
@@ -475,32 +602,28 @@ impl super::super::HeadlessWebBrowser {
             },
         }
 
-        let mut pending: Vec<(NodeId, Pending, Phase)> = Vec::new();
+        let mut pending: Vec<(NodeId, Pending, Phase, bool)> = Vec::new();
         let mut runnable = Vec::new();
         // An external script that is not loaded: its element gets `error`
-        let failed = |node: NodeId, name: &str, phase: Phase| RunnableScript {
+        let failed = |node: NodeId, name: &str, phase: Phase, is_module: bool| RunnableScript {
             node,
             name: name.to_string(),
             source: None,
             external: true,
+            is_module,
             phase,
         };
         for script in scripts {
-            match script.kind {
+            let is_module = match script.kind {
                 ScriptKind::Data => continue,
-                ScriptKind::Module => {
-                    // TODO(a3): module scripts need a module loader in the
-                    // page runtime (fork: deno_web_page has none yet).
-                    let what = script.src.as_deref().unwrap_or("an inline module script");
-                    tracing::debug!("skipping module script {what} on {page_url}");
-                    self.page.push_console(
-                        "warning",
-                        format!("Module scripts are not supported yet; skipped {what}"),
-                    );
-                    continue;
-                }
-                ScriptKind::Classic => {}
-            }
+                ScriptKind::Module => true,
+                ScriptKind::Classic => false,
+            };
+            let effective_phase = if is_module && script.phase == Phase::Blocking {
+                Phase::Deferred
+            } else {
+                script.phase
+            };
 
             let Some(src) = script.src else {
                 if script.text.trim().is_empty() {
@@ -519,7 +642,12 @@ impl super::super::HeadlessWebBrowser {
                     );
                     continue;
                 }
-                pending.push((script.node, Pending::Inline(script.text), script.phase));
+                pending.push((
+                    script.node,
+                    Pending::Inline(script.text),
+                    effective_phase,
+                    is_module,
+                ));
                 continue;
             };
 
@@ -531,7 +659,7 @@ impl super::super::HeadlessWebBrowser {
                 Err(e) => {
                     self.page
                         .push_console("error", format!("Failed to load script '{src}': {e}"));
-                    runnable.push(failed(script.node, &src, script.phase));
+                    runnable.push(failed(script.node, &src, effective_phase, is_module));
                     continue;
                 }
             };
@@ -549,7 +677,7 @@ impl super::super::HeadlessWebBrowser {
                     "error",
                     format!("Mixed content: blocked insecure script {url} on a secure page"),
                 );
-                runnable.push(failed(script.node, &url, script.phase));
+                runnable.push(failed(script.node, &url, effective_phase, is_module));
                 continue;
             }
             if let Some(csp) = &self.csp_policy
@@ -563,7 +691,7 @@ impl super::super::HeadlessWebBrowser {
                          Content-Security-Policy (script-src)"
                     ),
                 );
-                runnable.push(failed(script.node, &url, script.phase));
+                runnable.push(failed(script.node, &url, effective_phase, is_module));
                 continue;
             }
             pending.push((
@@ -572,7 +700,8 @@ impl super::super::HeadlessWebBrowser {
                     url,
                     integrity: script.integrity,
                 },
-                script.phase,
+                effective_phase,
+                is_module,
             ));
         }
 
@@ -580,7 +709,7 @@ impl super::super::HeadlessWebBrowser {
         // concurrent fetch per distinct URL.
         let mut sources: HashMap<String, Result<String, String>> = HashMap::new();
         let mut to_fetch: Vec<String> = Vec::new();
-        for (_, script, _) in &pending {
+        for (_, script, _, _) in &pending {
             let Pending::External { url, .. } = script else {
                 continue;
             };
@@ -607,13 +736,14 @@ impl super::super::HeadlessWebBrowser {
             sources.insert(url, result.map_err(|e| e.to_string()));
         }
 
-        for (node, script, phase) in pending {
+        for (node, script, phase, is_module) in pending {
             match script {
                 Pending::Inline(source) => runnable.push(RunnableScript {
                     node,
                     name: page_url.to_string(),
                     source: Some(source),
                     external: false,
+                    is_module,
                     phase,
                 }),
                 Pending::External { url, integrity } => match sources.get(&url) {
@@ -628,7 +758,7 @@ impl super::super::HeadlessWebBrowser {
                                      for {url}; the script was blocked"
                                 ),
                             );
-                            runnable.push(failed(node, &url, phase));
+                            runnable.push(failed(node, &url, phase, is_module));
                             continue;
                         }
                         self.resource_cache.insert(url.clone(), source.clone());
@@ -637,6 +767,7 @@ impl super::super::HeadlessWebBrowser {
                             name: url,
                             source: Some(source.clone()),
                             external: true,
+                            is_module,
                             phase,
                         });
                     }
@@ -645,7 +776,7 @@ impl super::super::HeadlessWebBrowser {
                             "error",
                             format!("Failed to load script {url}: {reason}"),
                         );
-                        runnable.push(failed(node, &url, phase));
+                        runnable.push(failed(node, &url, phase, is_module));
                     }
                     None => {}
                 },
@@ -677,6 +808,7 @@ impl super::super::HeadlessWebBrowser {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let result = js.run_until_idle(remaining).await;
             self.page.collect_js_output();
+            self.sync_cookies_from_page();
             let idle = match result {
                 Ok(idle) => idle,
                 Err(error) => {
@@ -793,9 +925,12 @@ impl super::super::HeadlessWebBrowser {
                 .url()
                 .is_some_and(|current| is_same_document_navigation(current, &url))
         {
-            // TODO(a3): the page runtime has no way to be told its URL
-            // changed, so `location.hash` keeps its old value.
-            tracing::debug!("same-document navigation to {url}: nothing to load");
+            tracing::debug!("same-document navigation to {url}: updating location/hash");
+            self.page.set_url_in_place(url.clone());
+            if let Some(js) = self.page.js() {
+                let _ = js.set_url(&url);
+            }
+            self.page.collect_js_output();
             return Ok(None);
         }
         self.fetch_and_load(&url, false, history).await.map(Some)
@@ -926,6 +1061,7 @@ impl super::super::HeadlessWebBrowser {
         };
         let result = call(js);
         self.page.collect_js_output();
+        self.sync_cookies_from_page();
         Ok(result?)
     }
 
@@ -1037,7 +1173,7 @@ mod tests {
             }
             .boxed_local()
         });
-        assert!(html.contains(r#"<div id="out">after</div>"#), "{html}");
+        assert!(html.contains(r#"<div id="out">module</div>"#), "{html}");
         let has = |level: &str, needle: &str| {
             console
                 .iter()
@@ -1045,10 +1181,6 @@ mod tests {
         };
         assert!(has("log", "one"), "{console:?}");
         assert!(has("error", "missingFunction"), "{console:?}");
-        assert!(
-            has("warning", "Module scripts are not supported"),
-            "{console:?}"
-        );
     }
 
     #[test]
@@ -1495,5 +1627,139 @@ mod tests {
             sha256_base64("alert(1)"),
             "bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI="
         );
+    }
+
+    #[test]
+    fn document_write_and_current_script_work_during_load() {
+        let html = on_browser_thread(|browser| {
+            async move {
+                load(
+                    &browser,
+                    r#"<!DOCTYPE html><body>
+                    <div id="before">before</div>
+                    <script id="writer" data-tag="ok">
+                      const tag = document.currentScript ? document.currentScript.getAttribute('data-tag') : 'none';
+                      document.write('<p id="written">tag=' + tag + '</p>');
+                    </script>
+                    <div id="after">after</div>
+                    </body>"#,
+                )
+                .await;
+                browser.lock().unwrap().get_current_content()
+            }
+            .boxed_local()
+        });
+        assert!(html.contains(r#"<p id="written">tag=ok</p>"#), "{html}");
+    }
+
+    #[test]
+    fn mutation_observer_and_custom_elements_and_es_module_work() {
+        let html = on_browser_thread(|browser| {
+            async move {
+                load(
+                    &browser,
+                    r#"<!DOCTYPE html><body>
+                    <ul id="list"></ul>
+                    <p id="obs">0</p>
+                    <hello-box who="World"></hello-box>
+                    <p id="mod">pending</p>
+                    <script>
+                      const list = document.getElementById('list');
+                      let seen = 0;
+                      new MutationObserver(recs => {
+                        for (const r of recs) seen += r.addedNodes.length;
+                        document.getElementById('obs').textContent = String(seen);
+                      }).observe(list, { childList: true });
+                      const li = document.createElement('li');
+                      li.textContent = 'item';
+                      list.appendChild(li);
+
+                      class HelloBox extends HTMLElement {
+                        connectedCallback() {
+                          this.textContent = 'Hello ' + this.getAttribute('who');
+                        }
+                      }
+                      customElements.define('hello-box', HelloBox);
+                    </script>
+                    <script type="module">
+                      await Promise.resolve();
+                      document.getElementById('mod').textContent = 'module-ok';
+                    </script>
+                    </body>"#,
+                )
+                .await;
+                browser.lock().unwrap().get_current_content()
+            }
+            .boxed_local()
+        });
+        assert!(html.contains(r#"<p id="obs">1</p>"#), "{html}");
+        assert!(html.contains("Hello World"), "{html}");
+        assert!(html.contains(r#"<p id="mod">module-ok</p>"#), "{html}");
+    }
+
+    #[test]
+    fn document_cookie_syncs_between_js_and_rust_store() {
+        let (js_cookie, rust_cookies) = on_browser_thread(|browser| {
+            async move {
+                {
+                    let b = browser.lock().unwrap();
+                    let url = url::Url::parse(PAGE_URL).unwrap();
+                    let mut store = b.cookie_store.lock().unwrap();
+                    let _ = store.parse("seed=from_rust; Path=/", &url);
+                }
+                load(
+                    &browser,
+                    r#"<!DOCTYPE html><body>
+                    <p id="seen"></p>
+                    <script>
+                      document.getElementById('seen').textContent = document.cookie;
+                      document.cookie = 'from_js=42; Path=/';
+                    </script>
+                    </body>"#,
+                )
+                .await;
+                let b = browser.lock().unwrap();
+                let seen = b.get_current_content();
+                let url = url::Url::parse(PAGE_URL).unwrap();
+                let store = b.cookie_store.lock().unwrap();
+                let rust_val: String = store
+                    .get_request_values(&url)
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                (seen, rust_val)
+            }
+            .boxed_local()
+        });
+        assert!(js_cookie.contains("seed=from_rust"), "{js_cookie}");
+        assert!(rust_cookies.contains("from_js=42"), "{rust_cookies}");
+        assert!(rust_cookies.contains("seed=from_rust"), "{rust_cookies}");
+    }
+
+    #[test]
+    fn same_document_hash_navigation_fires_hashchange() {
+        let html = on_browser_thread(|browser| {
+            async move {
+                load(
+                    &browser,
+                    r#"<!DOCTYPE html><body>
+                    <p id="out">none</p>
+                    <script>
+                      window.addEventListener('hashchange', () => {
+                        document.getElementById('out').textContent = location.hash;
+                      });
+                      location.href = 'https://app.example.test/page#section2';
+                    </script>
+                    </body>"#,
+                )
+                .await;
+                let mut b = browser.lock().unwrap();
+                let _ = b.follow_script_navigations().await;
+                b.settle(Duration::from_millis(50)).await;
+                b.get_current_content()
+            }
+            .boxed_local()
+        });
+        assert!(html.contains(r#"<p id="out">#section2</p>"#), "{html}");
     }
 }

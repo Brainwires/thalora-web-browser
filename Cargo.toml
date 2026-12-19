@@ -47,8 +47,8 @@ thalora-dom = { path = "crates/thalora-dom" }
 # same fork crate, named here to initialize the V8 platform and to turn on
 # the features the fork's workspace sets for its own members (the prebuilt V8
 # archive is built against the custom libc++). See docs/A3_V8_LINK_NOTES.md.
-deno_web_page = { git = "https://github.com/Brainwires/deno", rev = "5780f40a7410206117ee44c27ccaeb37bdd4170e", optional = true }
-deno_core = { git = "https://github.com/Brainwires/deno", rev = "5780f40a7410206117ee44c27ccaeb37bdd4170e", default-features = false, features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"], optional = true }
+deno_web_page = { git = "https://github.com/Brainwires/deno", rev = "9d26c03843c00be6688ecd5fc01c5427fa6fc87d", optional = true }
+deno_core = { git = "https://github.com/Brainwires/deno", rev = "9d26c03843c00be6688ecd5fc01c5427fa6fc87d", default-features = false, features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"], optional = true }
 scraper = "0.24"
 kuchikiki = "0.8"
 
@@ -212,7 +212,7 @@ v8 = { git = "https://github.com/Brainwires/rusty_v8", rev = "f72a5f53280688d310
 # deno_web/deno_fetch), so the crates.io sys_traits does not compile there.
 # Cargo finds the package by name inside the fork repository
 # (libs/vendor/sys_traits). Keep the rev equal to the deno_web_page one.
-sys_traits = { git = "https://github.com/Brainwires/deno", rev = "5780f40a7410206117ee44c27ccaeb37bdd4170e" }
+sys_traits = { git = "https://github.com/Brainwires/deno", rev = "9d26c03843c00be6688ecd5fc01c5427fa6fc87d" }
 
 # `deno_web_page` depends on thalora-dom by git revision of this repository.
 # Resolve it to the workspace crate instead, so there is one

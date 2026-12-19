@@ -1,5 +1,4 @@
 {
-  "known_failing": "V8 PageRuntime does not yet support parser-time document.write() (Phase 0.3)",
   "text": ["Written by document.write", "Static footer text"],
   "min_refs": 0
 }

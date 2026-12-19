@@ -362,8 +362,11 @@ fn walk(
         }
     }
 
-    let children: Vec<NodeId> = match doc.element_children(el) {
-        Ok(children) => children.collect(),
+    let children: Vec<NodeId> = match doc.composed_children(el) {
+        Ok(children) => children
+            .into_iter()
+            .filter(|&c| doc.as_element(c).is_some())
+            .collect(),
         Err(_) => return,
     };
     for child in children {
@@ -1116,5 +1119,44 @@ mod tests {
         assert!(!s.text.contains("- heading"), "{}", s.text);
         assert!(s.text.contains("[ref=e1]"), "{}", s.text);
         assert!(s.text.len() <= 80 * 4 + 120, "{}", s.text);
+    }
+
+    #[test]
+    fn snapshot_traverses_shadow_dom_and_slotted_children() {
+        let mut doc = Document::parse_html(
+            r#"<!DOCTYPE html><body><user-card id="c"><button slot="action">Follow</button></user-card></body>"#,
+        );
+        let host = doc.get_element_by_id("c").unwrap();
+        let shadow = doc
+            .attach_shadow(host, thalora_dom::ShadowRootMode::Open)
+            .unwrap();
+        let h2 = doc.create_element("h2").unwrap();
+        let title = doc.create_text_node("Ada");
+        doc.append_child(h2, title).unwrap();
+        let slot = doc.create_element("slot").unwrap();
+        doc.set_attribute(slot, "name", "action").unwrap();
+        doc.append_child(shadow, h2).unwrap();
+        doc.append_child(shadow, slot).unwrap();
+
+        let mut table = RefTable::default();
+        let snap = build_snapshot(
+            &doc,
+            "shadow-1",
+            &mut table,
+            SnapshotOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            snap.text.contains(r#"heading "Ada" [level=2]"#),
+            "{}",
+            snap.text
+        );
+        assert!(
+            snap.text.contains(r#"button "Follow" [ref=e1]"#),
+            "{}",
+            snap.text
+        );
+        assert_eq!(snap.ref_count, 1);
     }
 }
