@@ -5,6 +5,8 @@ members = [
     "crates/thalora-render",
     "crates/thalora-net",
     "crates/thalora-sandbox",
+    "crates/thalora-gpui",
+    "crates/thalora-cdp",
     "crates/thalora-webrtc",
     "vfs",
     "shared/thalora-constants",
@@ -44,6 +46,8 @@ thalora-dom = { path = "crates/thalora-dom" }
 thalora-render = { path = "crates/thalora-render" }
 thalora-net = { path = "crates/thalora-net" }
 thalora-sandbox = { path = "crates/thalora-sandbox" }
+thalora-gpui = { path = "crates/thalora-gpui" }
+thalora-cdp = { path = "crates/thalora-cdp", optional = true }
 
 # Page JavaScript: the Brainwires deno fork's V8 page runtime (ext/web_page,
 # branch thalora/web-page). Keep the rev in sync with scripts/deno-fork.rev
@@ -158,6 +162,7 @@ core = [
     "dep:reqwest_cookie_store",
     "dep:tokio-tungstenite",
     "dep:tungstenite",
+    "dep:thalora-cdp",
     "dep:dirs",
     "dep:deno_web_page",
     "dep:deno_core",
