@@ -1,9 +1,25 @@
-use scraper::{Html, Selector};
 use serde_json::Value;
+use thalora_dom::{Document, NodeId};
+
+fn joined_text(doc: &Document, id: NodeId) -> String {
+    doc.descendant_texts(id)
+        .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+        .unwrap_or_default()
+}
+
+fn element_text_or_meta_content(doc: &Document, id: NodeId) -> String {
+    if let Some(el) = doc.as_element(id)
+        && &**el.local_name() == "meta"
+    {
+        return el.attr("content").unwrap_or("").to_string();
+    }
+    joined_text(doc, id)
+}
 
 /// Extract article metadata (author, publish date, tags) from HTML content
 pub fn extract(html: &str) -> Value {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
+    let root = document.document();
     let mut metadata = serde_json::json!({
         "title": null,
         "author": null,
@@ -14,24 +30,11 @@ pub fn extract(html: &str) -> Value {
     });
 
     // Extract title
-    if let Ok(title_selector) = Selector::parse(
+    if let Ok(Some(title_element)) = document.query_selector(
+        root,
         "title, h1, .title, .article-title, [property='og:title'], [name='twitter:title']",
-    ) && let Some(title_element) = document.select(&title_selector).next()
-    {
-        let title = if title_element.value().name() == "meta" {
-            title_element
-                .value()
-                .attr("content")
-                .unwrap_or("")
-                .to_string()
-        } else {
-            title_element
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_string()
-        };
+    ) {
+        let title = element_text_or_meta_content(&document, title_element);
         if !title.is_empty() {
             metadata["title"] = Value::String(title);
         }
@@ -49,23 +52,8 @@ pub fn extract(html: &str) -> Value {
     ];
 
     for selector_str in &author_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(author_element) = document.select(&selector).next()
-        {
-            let author = if author_element.value().name() == "meta" {
-                author_element
-                    .value()
-                    .attr("content")
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                author_element
-                    .text()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
-                    .to_string()
-            };
+        if let Ok(Some(author_element)) = document.query_selector(root, selector_str) {
+            let author = element_text_or_meta_content(&document, author_element);
             if !author.is_empty() {
                 metadata["author"] = Value::String(author);
                 break;
@@ -86,20 +74,19 @@ pub fn extract(html: &str) -> Value {
     ];
 
     for selector_str in &date_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(date_element) = document.select(&selector).next()
-        {
-            let date = if let Some(datetime) = date_element.value().attr("datetime") {
+        if let Ok(Some(date_element)) = document.query_selector(root, selector_str) {
+            let date = if let Some(datetime) = document
+                .as_element(date_element)
+                .and_then(|el| el.attr("datetime"))
+            {
                 datetime.to_string()
-            } else if let Some(content) = date_element.value().attr("content") {
+            } else if let Some(content) = document
+                .as_element(date_element)
+                .and_then(|el| el.attr("content"))
+            {
                 content.to_string()
             } else {
-                date_element
-                    .text()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
-                    .to_string()
+                joined_text(&document, date_element)
             };
             if !date.is_empty() {
                 metadata["publish_date"] = Value::String(date);
@@ -120,22 +107,9 @@ pub fn extract(html: &str) -> Value {
 
     let mut tags = Vec::new();
     for selector_str in &tag_selectors {
-        if let Ok(selector) = Selector::parse(selector_str) {
-            for tag_element in document.select(&selector) {
-                let tag = if tag_element.value().name() == "meta" {
-                    tag_element
-                        .value()
-                        .attr("content")
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    tag_element
-                        .text()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .trim()
-                        .to_string()
-                };
+        if let Ok(tag_elements) = document.query_selector_all(root, selector_str) {
+            for tag_element in tag_elements {
+                let tag = element_text_or_meta_content(&document, tag_element);
 
                 if !tag.is_empty() {
                     // Split comma-separated keywords
@@ -168,23 +142,8 @@ pub fn extract(html: &str) -> Value {
     ];
 
     for selector_str in &desc_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(desc_element) = document.select(&selector).next()
-        {
-            let description = if desc_element.value().name() == "meta" {
-                desc_element
-                    .value()
-                    .attr("content")
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                desc_element
-                    .text()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
-                    .to_string()
-            };
+        if let Ok(Some(desc_element)) = document.query_selector(root, selector_str) {
+            let description = element_text_or_meta_content(&document, desc_element);
             if !description.is_empty() {
                 metadata["description"] = Value::String(description);
                 break;
@@ -193,9 +152,10 @@ pub fn extract(html: &str) -> Value {
     }
 
     // Extract canonical URL
-    if let Ok(canonical_selector) = Selector::parse("[rel='canonical']")
-        && let Some(canonical_element) = document.select(&canonical_selector).next()
-        && let Some(href) = canonical_element.value().attr("href")
+    if let Ok(Some(canonical_element)) = document.query_selector(root, "[rel='canonical']")
+        && let Some(href) = document
+            .as_element(canonical_element)
+            .and_then(|el| el.attr("href"))
     {
         metadata["canonical_url"] = Value::String(href.to_string());
     }

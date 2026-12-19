@@ -1,18 +1,17 @@
-use scraper::{ElementRef, Selector};
+use thalora_dom::{Document, NodeId};
 use url::Url;
 
+fn joined_text(doc: &Document, id: NodeId) -> String {
+    doc.descendant_texts(id)
+        .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Extract title from an element using multiple selector strategies
-pub fn extract_generic_title(element: &ElementRef, selectors: &[&str]) -> String {
+pub fn extract_generic_title(doc: &Document, element: NodeId, selectors: &[&str]) -> String {
     for selector_str in selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(title_element) = element.select(&selector).next()
-        {
-            let title = title_element
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_string();
+        if let Ok(Some(title_element)) = doc.query_selector(element, selector_str) {
+            let title = joined_text(doc, title_element);
             if !title.is_empty() && title.len() > 3 {
                 return title;
             }
@@ -22,15 +21,8 @@ pub fn extract_generic_title(element: &ElementRef, selectors: &[&str]) -> String
     // Fallback: look for any heading in the element
     let fallback_selectors = ["h1", "h2", "h3", "h4", "h5", "h6"];
     for selector_str in &fallback_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(title_element) = element.select(&selector).next()
-        {
-            let title = title_element
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_string();
+        if let Ok(Some(title_element)) = doc.query_selector(element, selector_str) {
+            let title = joined_text(doc, title_element);
             if !title.is_empty() && title.len() > 3 {
                 return title;
             }
@@ -41,11 +33,10 @@ pub fn extract_generic_title(element: &ElementRef, selectors: &[&str]) -> String
 }
 
 /// Extract URL from an element using multiple selector strategies
-pub fn extract_generic_url(element: &ElementRef, selectors: &[&str]) -> String {
+pub fn extract_generic_url(doc: &Document, element: NodeId, selectors: &[&str]) -> String {
     for selector_str in selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(link_element) = element.select(&selector).next()
-            && let Some(href) = link_element.value().attr("href")
+        if let Ok(Some(link_element)) = doc.query_selector(element, selector_str)
+            && let Some(href) = doc.as_element(link_element).and_then(|el| el.attr("href"))
         {
             let cleaned_url = clean_url(href);
             if !cleaned_url.is_empty() && cleaned_url.starts_with("http") {
@@ -55,9 +46,8 @@ pub fn extract_generic_url(element: &ElementRef, selectors: &[&str]) -> String {
     }
 
     // Fallback: look for any link in the element
-    if let Ok(selector) = Selector::parse("a[href]")
-        && let Some(link_element) = element.select(&selector).next()
-        && let Some(href) = link_element.value().attr("href")
+    if let Ok(Some(link_element)) = doc.query_selector(element, "a[href]")
+        && let Some(href) = doc.as_element(link_element).and_then(|el| el.attr("href"))
     {
         let cleaned_url = clean_url(href);
         if !cleaned_url.is_empty() && cleaned_url.starts_with("http") {
@@ -69,17 +59,10 @@ pub fn extract_generic_url(element: &ElementRef, selectors: &[&str]) -> String {
 }
 
 /// Extract snippet from an element using multiple selector strategies
-pub fn extract_generic_snippet(element: &ElementRef, selectors: &[&str]) -> String {
+pub fn extract_generic_snippet(doc: &Document, element: NodeId, selectors: &[&str]) -> String {
     for selector_str in selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(snippet_element) = element.select(&selector).next()
-        {
-            let snippet = snippet_element
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_string();
+        if let Ok(Some(snippet_element)) = doc.query_selector(element, selector_str) {
+            let snippet = joined_text(doc, snippet_element);
             if !snippet.is_empty() && snippet.len() > 10 && snippet.len() < 500 {
                 return snippet;
             }
@@ -87,15 +70,8 @@ pub fn extract_generic_snippet(element: &ElementRef, selectors: &[&str]) -> Stri
     }
 
     // Fallback: look for paragraph text
-    if let Ok(selector) = Selector::parse("p")
-        && let Some(snippet_element) = element.select(&selector).next()
-    {
-        let snippet = snippet_element
-            .text()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim()
-            .to_string();
+    if let Ok(Some(snippet_element)) = doc.query_selector(element, "p") {
+        let snippet = joined_text(doc, snippet_element);
         if !snippet.is_empty() && snippet.len() > 10 && snippet.len() < 500 {
             return snippet;
         }

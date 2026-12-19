@@ -1,5 +1,5 @@
-use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
+use thalora_dom::{Document, NodeId, Selector};
 
 /// Safety limits for colspan/rowspan to prevent DoS
 const MAX_COLSPAN: usize = 100;
@@ -8,18 +8,14 @@ const MAX_ROWSPAN: usize = 1000;
 /// Extract tables from HTML content using a 2D grid algorithm
 /// that properly handles colspan and rowspan attributes.
 pub fn extract(html: &str) -> Vec<Value> {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut tables = Vec::new();
 
-    let table_selector = match Selector::parse("table") {
-        Ok(s) => s,
-        Err(_) => return tables,
-    };
-
-    for table in document.select(&table_selector) {
-        let table_data = extract_single_table(&table);
-        if let Some(data) = table_data {
-            tables.push(data);
+    if let Ok(table_nodes) = document.query_selector_all(document.document(), "table") {
+        for table in table_nodes {
+            if let Some(data) = extract_single_table(&document, table) {
+                tables.push(data);
+            }
         }
     }
 
@@ -27,7 +23,7 @@ pub fn extract(html: &str) -> Vec<Value> {
 }
 
 /// Extract a single table element into structured JSON
-fn extract_single_table(table: &ElementRef) -> Option<Value> {
+fn extract_single_table(doc: &Document, table: NodeId) -> Option<Value> {
     let mut table_data = serde_json::json!({
         "headers": [],
         "rows": [],
@@ -35,34 +31,31 @@ fn extract_single_table(table: &ElementRef) -> Option<Value> {
     });
 
     // Extract caption if present (direct child only)
-    if let Ok(caption_selector) = Selector::parse("caption") {
-        for caption in table.select(&caption_selector) {
+    if let Ok(captions) = doc.query_selector_all(table, "caption") {
+        for caption in captions {
             // Only consider direct child captions (not from nested tables)
-            if is_direct_child_of_table(&caption, table) {
-                table_data["caption"] = Value::String(
-                    caption
-                        .text()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .trim()
-                        .to_string(),
-                );
+            if is_direct_child_of_table(doc, caption, table) {
+                let text = doc
+                    .descendant_texts(caption)
+                    .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+                    .unwrap_or_default();
+                table_data["caption"] = Value::String(text);
                 break;
             }
         }
     }
 
     // Collect all direct-child rows (not from nested tables)
-    let all_rows = collect_direct_rows(table);
+    let all_rows = collect_direct_rows(doc, table);
     if all_rows.is_empty() {
         return None;
     }
 
     // Determine which rows are header rows
-    let (header_row_count, has_thead) = detect_header_rows(table, &all_rows);
+    let (header_row_count, has_thead) = detect_header_rows(doc, table, &all_rows);
 
     // Build the 2D grid
-    let grid = build_grid(&all_rows);
+    let grid = build_grid(doc, &all_rows);
     if grid.is_empty() {
         return None;
     }
@@ -72,7 +65,7 @@ fn extract_single_table(table: &ElementRef) -> Option<Value> {
         header_row_count
     } else if !has_thead {
         // If first row is all <th> cells, treat as header
-        if is_all_th(&all_rows[0]) { 1 } else { 0 }
+        if is_all_th(doc, all_rows[0]) { 1 } else { 0 }
     } else {
         0
     };
@@ -120,35 +113,31 @@ fn extract_single_table(table: &ElementRef) -> Option<Value> {
 
 /// Check if an element is a direct child of the given table
 /// (not inside a nested table)
-fn is_direct_child_of_table(element: &ElementRef, table: &ElementRef) -> bool {
-    let table_id = table.id();
-    let mut current = element.parent();
-    while let Some(node) = current {
-        if let Some(el) = ElementRef::wrap(node)
-            && el.value().name() == "table"
-        {
-            return el.id() == table_id;
+fn is_direct_child_of_table(doc: &Document, element: NodeId, table: NodeId) -> bool {
+    if let Ok(ancestors) = doc.ancestor_elements(element) {
+        for ancestor in ancestors {
+            if let Some(el) = doc.as_element(ancestor)
+                && &**el.local_name() == "table"
+            {
+                return ancestor == table;
+            }
         }
-        current = node.parent();
     }
     false
 }
 
 /// Collect all direct <tr> elements from a table, respecting
 /// thead/tbody/tfoot structure but excluding nested table rows
-fn collect_direct_rows<'a>(table: &'a ElementRef<'a>) -> Vec<ElementRef<'a>> {
+fn collect_direct_rows(doc: &Document, table: NodeId) -> Vec<NodeId> {
     let mut rows = Vec::new();
 
-    let tr_selector = match Selector::parse("tr") {
-        Ok(s) => s,
-        Err(_) => return rows,
-    };
-
-    for tr in table.select(&tr_selector) {
-        // Only include rows that are direct children of this table
-        // (not rows from nested tables)
-        if is_direct_child_of_table(&tr, table) {
-            rows.push(tr);
+    if let Ok(trs) = doc.query_selector_all(table, "tr") {
+        for tr in trs {
+            // Only include rows that are direct children of this table
+            // (not rows from nested tables)
+            if is_direct_child_of_table(doc, tr, table) {
+                rows.push(tr);
+            }
         }
     }
 
@@ -156,30 +145,25 @@ fn collect_direct_rows<'a>(table: &'a ElementRef<'a>) -> Vec<ElementRef<'a>> {
 }
 
 /// Detect how many header rows exist
-fn detect_header_rows(table: &ElementRef, rows: &[ElementRef]) -> (usize, bool) {
-    let thead_selector = match Selector::parse("thead") {
-        Ok(s) => s,
-        Err(_) => return (0, false),
-    };
-
+fn detect_header_rows(doc: &Document, table: NodeId, rows: &[NodeId]) -> (usize, bool) {
     // Check for <thead>
-    let has_thead = table.select(&thead_selector).next().is_some();
+    let has_thead = matches!(doc.query_selector(table, "thead"), Ok(Some(_)));
 
     if has_thead {
         // Count rows inside thead
-        let tr_selector = match Selector::parse("thead > tr") {
-            Ok(s) => s,
-            Err(_) => return (0, true),
-        };
-        let thead_row_count = table
-            .select(&tr_selector)
-            .filter(|tr| is_direct_child_of_table(tr, table))
-            .count();
+        let thead_row_count = doc
+            .query_selector_all(table, "thead > tr")
+            .map(|trs| {
+                trs.into_iter()
+                    .filter(|&tr| is_direct_child_of_table(doc, tr, table))
+                    .count()
+            })
+            .unwrap_or(0);
         return (thead_row_count, true);
     }
 
     // No thead - check if first row is all <th>
-    if !rows.is_empty() && is_all_th(&rows[0]) {
+    if !rows.is_empty() && is_all_th(doc, rows[0]) {
         return (1, false);
     }
 
@@ -187,16 +171,18 @@ fn detect_header_rows(table: &ElementRef, rows: &[ElementRef]) -> (usize, bool) 
 }
 
 /// Check if all cells in a row are <th> elements
-fn is_all_th(row: &ElementRef) -> bool {
-    let cell_selector = match Selector::parse("td, th") {
-        Ok(s) => s,
-        Err(_) => return false,
+fn is_all_th(doc: &Document, row: NodeId) -> bool {
+    let Ok(cells) = doc.query_selector_all(row, "td, th") else {
+        return false;
     };
 
     let mut has_cells = false;
-    for cell in row.select(&cell_selector) {
+    for cell in cells {
         has_cells = true;
-        if cell.value().name() != "th" {
+        if doc
+            .as_element(cell)
+            .is_none_or(|el| &**el.local_name() != "th")
+        {
             return false;
         }
     }
@@ -204,22 +190,24 @@ fn is_all_th(row: &ElementRef) -> bool {
 }
 
 /// Build a 2D grid from table rows, handling colspan and rowspan
-fn build_grid(rows: &[ElementRef]) -> Vec<Vec<Option<String>>> {
+fn build_grid(doc: &Document, rows: &[NodeId]) -> Vec<Vec<Option<String>>> {
     if rows.is_empty() {
         return Vec::new();
     }
 
+    let Ok(cell_selector) = Selector::parse("td, th") else {
+        return Vec::new();
+    };
+
     // First pass: determine the max number of columns
     let mut max_cols = 0;
-    for row in rows {
+    for &row in rows {
         let mut col_count = 0;
-        let cell_selector = match Selector::parse("td, th") {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        for cell in row.select(&cell_selector) {
-            let colspan = parse_span_attr(&cell, "colspan").min(MAX_COLSPAN);
-            col_count += colspan;
+        if let Ok(cells) = doc.select_all(row, &cell_selector) {
+            for cell in cells {
+                let colspan = parse_span_attr(doc, cell, "colspan").min(MAX_COLSPAN);
+                col_count += colspan;
+            }
         }
         if col_count > max_cols {
             max_cols = col_count;
@@ -238,15 +226,14 @@ fn build_grid(rows: &[ElementRef]) -> Vec<Vec<Option<String>>> {
     let mut grid: Vec<Vec<Option<String>>> = vec![vec![None; max_cols]; num_rows];
 
     // Second pass: fill the grid with cell contents
-    for (row_idx, row) in rows.iter().enumerate() {
-        let cell_selector = match Selector::parse("td, th") {
-            Ok(s) => s,
-            Err(_) => continue,
+    for (row_idx, &row) in rows.iter().enumerate() {
+        let Ok(cells) = doc.select_all(row, &cell_selector) else {
+            continue;
         };
 
         let mut col_idx = 0;
 
-        for cell in row.select(&cell_selector) {
+        for cell in cells {
             // Skip columns already occupied by prior rowspans
             while col_idx < max_cols && grid[row_idx][col_idx].is_some() {
                 col_idx += 1;
@@ -256,10 +243,13 @@ fn build_grid(rows: &[ElementRef]) -> Vec<Vec<Option<String>>> {
                 break;
             }
 
-            let colspan = parse_span_attr(&cell, "colspan").min(MAX_COLSPAN);
-            let rowspan = parse_span_attr(&cell, "rowspan").min(MAX_ROWSPAN);
+            let colspan = parse_span_attr(doc, cell, "colspan").min(MAX_COLSPAN);
+            let rowspan = parse_span_attr(doc, cell, "rowspan").min(MAX_ROWSPAN);
 
-            let text = cell.text().collect::<Vec<_>>().join(" ").trim().to_string();
+            let text = doc
+                .descendant_texts(cell)
+                .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+                .unwrap_or_default();
 
             // Fill grid positions for this cell's span
             for dr in 0..rowspan {
@@ -300,9 +290,9 @@ fn build_grid(rows: &[ElementRef]) -> Vec<Vec<Option<String>>> {
 }
 
 /// Parse a colspan or rowspan attribute value, defaulting to 1
-fn parse_span_attr(cell: &ElementRef, attr_name: &str) -> usize {
-    cell.value()
-        .attr(attr_name)
+fn parse_span_attr(doc: &Document, cell: NodeId, attr_name: &str) -> usize {
+    doc.as_element(cell)
+        .and_then(|el| el.attr(attr_name))
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1)
         .max(1) // Minimum span is 1

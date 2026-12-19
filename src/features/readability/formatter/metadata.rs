@@ -1,8 +1,8 @@
 // Article metadata extraction (title, author, date)
 
 use anyhow::Result;
-use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
+use thalora_dom::Document;
 
 /// Metadata extracted from the content
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -18,44 +18,46 @@ pub struct ContentMetadata {
 }
 
 /// Extract metadata from the HTML document
-pub(super) fn extract_metadata(html: &Html, base_url: &str) -> Result<ContentMetadata> {
+pub(super) fn extract_metadata(document: &Document, base_url: &str) -> Result<ContentMetadata> {
     Ok(ContentMetadata {
-        title: extract_title(html),
-        author: extract_author(html),
-        publication_date: extract_publication_date(html),
-        main_image: extract_main_image(html, base_url),
-        description: extract_description(html),
-        tags: extract_tags(html),
+        title: extract_title(document),
+        author: extract_author(document),
+        publication_date: extract_publication_date(document),
+        main_image: extract_main_image(document, base_url),
+        description: extract_description(document),
+        tags: extract_tags(document),
         ..Default::default()
     })
 }
 
 /// Extract title from various sources
-pub(super) fn extract_title(html: &Html) -> Option<String> {
+pub(super) fn extract_title(document: &Document) -> Option<String> {
+    let root = document.document();
+
     // Try h1 first
-    if let Ok(h1_selector) = Selector::parse("h1")
-        && let Some(h1) = html.select(&h1_selector).next()
-    {
-        let title = get_text_content(&h1);
+    if let Some(h1) = document.query_selector(root, "h1").ok().flatten() {
+        let title = super::text_extraction::get_text_content(document, h1);
         if !title.is_empty() && title.len() > 10 && title.len() < 200 {
             return Some(title);
         }
     }
 
     // Try title tag
-    if let Ok(title_selector) = Selector::parse("title")
-        && let Some(title_elem) = html.select(&title_selector).next()
-    {
-        let title = get_text_content(&title_elem);
+    if let Some(title_elem) = document.query_selector(root, "title").ok().flatten() {
+        let title = super::text_extraction::get_text_content(document, title_elem);
         if !title.is_empty() {
             return Some(title);
         }
     }
 
     // Try Open Graph title
-    if let Ok(og_title_selector) = Selector::parse(r#"meta[property="og:title"]"#)
-        && let Some(og_title) = html.select(&og_title_selector).next()
-        && let Some(content) = og_title.value().attr("content")
+    if let Some(og_title) = document
+        .query_selector(root, r#"meta[property="og:title"]"#)
+        .ok()
+        .flatten()
+        && let Some(content) = document
+            .as_element(og_title)
+            .and_then(|e| e.attr("content"))
     {
         return Some(content.to_string());
     }
@@ -64,7 +66,8 @@ pub(super) fn extract_title(html: &Html) -> Option<String> {
 }
 
 /// Extract author information
-pub(super) fn extract_author(html: &Html) -> Option<String> {
+pub(super) fn extract_author(document: &Document) -> Option<String> {
+    let root = document.document();
     // Try various author selectors
     let author_selectors = [
         r#"meta[name="author"]"#,
@@ -75,13 +78,11 @@ pub(super) fn extract_author(html: &Html) -> Option<String> {
     ];
 
     for selector_str in &author_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(element) = html.select(&selector).next()
-        {
-            if let Some(content) = element.value().attr("content") {
+        if let Some(element) = document.query_selector(root, selector_str).ok().flatten() {
+            if let Some(content) = document.as_element(element).and_then(|e| e.attr("content")) {
                 return Some(content.to_string());
             } else {
-                let text = get_text_content(&element);
+                let text = super::text_extraction::get_text_content(document, element);
                 if !text.is_empty() && text.len() < 100 {
                     return Some(text);
                 }
@@ -93,7 +94,8 @@ pub(super) fn extract_author(html: &Html) -> Option<String> {
 }
 
 /// Extract publication date
-pub(super) fn extract_publication_date(html: &Html) -> Option<String> {
+pub(super) fn extract_publication_date(document: &Document) -> Option<String> {
+    let root = document.document();
     let date_selectors = [
         r#"meta[property="article:published_time"]"#,
         r#"meta[name="publishdate"]"#,
@@ -103,12 +105,12 @@ pub(super) fn extract_publication_date(html: &Html) -> Option<String> {
     ];
 
     for selector_str in &date_selectors {
-        if let Ok(selector) = Selector::parse(selector_str)
-            && let Some(element) = html.select(&selector).next()
+        if let Some(element) = document.query_selector(root, selector_str).ok().flatten()
+            && let Some(el_data) = document.as_element(element)
         {
-            if let Some(datetime) = element.value().attr("datetime") {
+            if let Some(datetime) = el_data.attr("datetime") {
                 return Some(datetime.to_string());
-            } else if let Some(content) = element.value().attr("content") {
+            } else if let Some(content) = el_data.attr("content") {
                 return Some(content.to_string());
             }
         }
@@ -118,31 +120,34 @@ pub(super) fn extract_publication_date(html: &Html) -> Option<String> {
 }
 
 /// Extract main image
-pub(super) fn extract_main_image(html: &Html, base_url: &str) -> Option<String> {
+pub(super) fn extract_main_image(document: &Document, base_url: &str) -> Option<String> {
+    let root = document.document();
+
     // Try Open Graph image first
-    if let Ok(og_image_selector) = Selector::parse(r#"meta[property="og:image"]"#)
-        && let Some(og_image) = html.select(&og_image_selector).next()
-        && let Some(content) = og_image.value().attr("content")
+    if let Some(og_image) = document
+        .query_selector(root, r#"meta[property="og:image"]"#)
+        .ok()
+        .flatten()
+        && let Some(content) = document
+            .as_element(og_image)
+            .and_then(|e| e.attr("content"))
         && let Ok(url) = super::resolve_url(content, base_url)
     {
         return Some(url);
     }
 
     // Try first significant image in content
-    if let Ok(img_selector) = Selector::parse("img") {
-        for img in html.select(&img_selector) {
-            if let Some(src) = img.value().attr("src")
+    if let Ok(imgs) = document.query_selector_all(root, "img") {
+        for img in imgs {
+            if let Some(el_data) = document.as_element(img)
+                && let Some(src) = el_data.attr("src")
                 && let Ok(url) = super::resolve_url(src, base_url)
             {
                 // Basic size filtering to avoid icons
-                if let Some(width) = img.value().attr("width")
-                    && let Ok(w) = width.parse::<u32>()
-                    && w >= 200
-                {
-                    return Some(url);
-                } else {
-                    // No explicit width, assume it might be main image
-                    return Some(url);
+                match el_data.attr("width").and_then(|w| w.parse::<u32>().ok()) {
+                    Some(w) if w >= 200 => return Some(url),
+                    Some(_) => {}
+                    None => return Some(url),
                 }
             }
         }
@@ -152,19 +157,25 @@ pub(super) fn extract_main_image(html: &Html, base_url: &str) -> Option<String> 
 }
 
 /// Extract description/summary
-pub(super) fn extract_description(html: &Html) -> Option<String> {
+pub(super) fn extract_description(document: &Document) -> Option<String> {
+    let root = document.document();
+
     // Try meta description
-    if let Ok(desc_selector) = Selector::parse(r#"meta[name="description"]"#)
-        && let Some(desc) = html.select(&desc_selector).next()
-        && let Some(content) = desc.value().attr("content")
+    if let Some(desc) = document
+        .query_selector(root, r#"meta[name="description"]"#)
+        .ok()
+        .flatten()
+        && let Some(content) = document.as_element(desc).and_then(|e| e.attr("content"))
     {
         return Some(content.to_string());
     }
 
     // Try Open Graph description
-    if let Ok(og_desc_selector) = Selector::parse(r#"meta[property="og:description"]"#)
-        && let Some(og_desc) = html.select(&og_desc_selector).next()
-        && let Some(content) = og_desc.value().attr("content")
+    if let Some(og_desc) = document
+        .query_selector(root, r#"meta[property="og:description"]"#)
+        .ok()
+        .flatten()
+        && let Some(content) = document.as_element(og_desc).and_then(|e| e.attr("content"))
     {
         return Some(content.to_string());
     }
@@ -173,64 +184,33 @@ pub(super) fn extract_description(html: &Html) -> Option<String> {
 }
 
 /// Extract tags/keywords
-pub(super) fn extract_tags(html: &Html) -> Vec<String> {
+pub(super) fn extract_tags(document: &Document) -> Vec<String> {
+    let root = document.document();
     let mut tags = Vec::new();
 
     // Try meta keywords
-    if let Ok(keywords_selector) = Selector::parse(r#"meta[name="keywords"]"#)
-        && let Some(keywords) = html.select(&keywords_selector).next()
-        && let Some(content) = keywords.value().attr("content")
+    if let Some(keywords) = document
+        .query_selector(root, r#"meta[name="keywords"]"#)
+        .ok()
+        .flatten()
+        && let Some(content) = document
+            .as_element(keywords)
+            .and_then(|e| e.attr("content"))
     {
         tags.extend(content.split(',').map(|s| s.trim().to_string()));
     }
 
     // Try article tags
-    if let Ok(tag_selector) = Selector::parse(r#"meta[property="article:tag"]"#) {
-        for tag_elem in html.select(&tag_selector) {
-            if let Some(content) = tag_elem.value().attr("content") {
+    if let Ok(tag_elems) = document.query_selector_all(root, r#"meta[property="article:tag"]"#) {
+        for tag_elem in tag_elems {
+            if let Some(content) = document
+                .as_element(tag_elem)
+                .and_then(|e| e.attr("content"))
+            {
                 tags.push(content.to_string());
             }
         }
     }
 
     tags
-}
-
-/// Get clean text content from an element, preserving word boundaries
-fn get_text_content(element: &ElementRef) -> String {
-    get_text_with_spacing(element)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Get text content while preserving proper spacing around inline elements
-fn get_text_with_spacing(element: &ElementRef) -> String {
-    let mut result = String::new();
-
-    for node in element.children() {
-        if let Some(child_element) = ElementRef::wrap(node) {
-            // For inline elements that might break words, ensure spacing
-            match child_element.value().name() {
-                "a" | "span" | "em" | "strong" | "i" | "b" | "code" => {
-                    // Add space before if needed
-                    if !result.is_empty() && !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                    result.push_str(&get_text_with_spacing(&child_element));
-                    // Add space after if needed
-                    if !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                }
-                _ => {
-                    result.push_str(&get_text_with_spacing(&child_element));
-                }
-            }
-        } else if let Some(text) = node.value().as_text() {
-            result.push_str(text);
-        }
-    }
-
-    result
 }

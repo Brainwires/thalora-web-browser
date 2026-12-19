@@ -22,8 +22,8 @@ pub use formatter::{FormattedContent, OutputFormat};
 pub use scorer::{ContentScore, ScoringMetrics};
 
 use anyhow::Result;
-use scraper::Html;
 use serde::{Deserialize, Serialize};
+use thalora_dom::Document;
 
 /// Configuration options for content extraction
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ impl ReadabilityEngine {
 
     /// Extract readable content from HTML
     pub fn extract(&mut self, html: &str, url: &str) -> Result<ExtractionResult> {
-        let document = Html::parse_document(html);
+        let document = Document::parse_html(html);
         let options = ExtractionOptions {
             base_url: url.to_string(),
             include_images: self.config.include_images,

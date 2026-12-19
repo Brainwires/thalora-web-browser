@@ -1,32 +1,36 @@
 // HTML parsing, DOM traversal, tag handling
 
 use anyhow::Result;
-use scraper::{ElementRef, Html, Selector};
+use thalora_dom::{Document, NodeData, NodeId, Selector};
 
 /// Convert HTML to structured JSON
-pub(super) fn to_structured(html: &Html, base_url: &str) -> Result<String> {
+pub(super) fn to_structured(document: &Document, base_url: &str) -> Result<String> {
     let mut sections = Vec::new();
+    let root = document.document();
 
-    if let Ok(selector) = Selector::parse("h1, h2, h3, h4, h5, h6, p, blockquote, img") {
-        for element in html.select(&selector) {
-            match element.value().name() {
+    if let Ok(selector) = Selector::parse("h1, h2, h3, h4, h5, h6, p, blockquote, img")
+        && let Ok(elements) = document.select_all(root, &selector)
+    {
+        for element in elements {
+            let Some(el_data) = document.as_element(element) else {
+                continue;
+            };
+            let tag_name = &**el_data.local_name();
+            match tag_name {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let level = element
-                        .value()
-                        .name()
+                    let level = tag_name
                         .chars()
                         .nth(1)
-                        .unwrap()
-                        .to_digit(10)
-                        .unwrap() as u8;
+                        .and_then(|c| c.to_digit(10))
+                        .unwrap_or(1) as u8;
                     sections.push(serde_json::json!({
                         "type": "heading",
                         "level": level,
-                        "content": super::text_extraction::get_text_content(&element)
+                        "content": super::text_extraction::get_text_content(document, element)
                     }));
                 }
                 "p" => {
-                    let content = super::text_extraction::get_text_content(&element);
+                    let content = super::text_extraction::get_text_content(document, element);
                     if !content.trim().is_empty() {
                         sections.push(serde_json::json!({
                             "type": "paragraph",
@@ -37,18 +41,18 @@ pub(super) fn to_structured(html: &Html, base_url: &str) -> Result<String> {
                 "blockquote" => {
                     sections.push(serde_json::json!({
                         "type": "quote",
-                        "content": super::text_extraction::get_text_content(&element)
+                        "content": super::text_extraction::get_text_content(document, element)
                     }));
                 }
                 "img" => {
-                    if let Some(src) = element.value().attr("src")
+                    if let Some(src) = el_data.attr("src")
                         && let Ok(resolved_url) = super::resolve_url(src, base_url)
                     {
                         sections.push(serde_json::json!({
                             "type": "image",
                             "src": resolved_url,
-                            "alt": element.value().attr("alt").unwrap_or(""),
-                            "title": element.value().attr("title").unwrap_or("")
+                            "alt": el_data.attr("alt").unwrap_or(""),
+                            "title": el_data.attr("title").unwrap_or("")
                         }));
                     }
                 }
@@ -67,80 +71,87 @@ pub(super) fn to_structured(html: &Html, base_url: &str) -> Result<String> {
 
 /// Recursively process element tree to maintain proper document structure
 pub(super) fn process_element_tree(
-    element: &ElementRef,
+    document: &Document,
+    element: NodeId,
     output: &mut String,
     base_url: &str,
 ) -> Result<()> {
-    let tag_name = element.value().name();
+    let Some(el_data) = document.as_element(element) else {
+        return Ok(());
+    };
+    let tag_name = &**el_data.local_name();
 
     match tag_name {
         "h1" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("# {}\n\n", content));
             }
         }
         "h2" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("## {}\n\n", content));
             }
         }
         "h3" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("### {}\n\n", content));
             }
         }
         "h4" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("#### {}\n\n", content));
             }
         }
         "h5" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("##### {}\n\n", content));
             }
         }
         "h6" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("###### {}\n\n", content));
             }
         }
         "p" => {
-            let content = process_paragraph(element, base_url)?;
+            let content = process_paragraph(document, element, base_url)?;
             if !content.trim().is_empty() {
                 output.push_str(&format!("{}\n\n", content));
             }
         }
         "blockquote" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("> {}\n\n", content));
             }
         }
         "pre" => {
-            let content = super::text_extraction::get_text_content(element);
+            let content = super::text_extraction::get_text_content(document, element);
             if !content.trim().is_empty() {
                 output.push_str(&format!("```\n{}\n```\n\n", content));
             }
         }
         "img" => {
-            if let Some(img_md) = format_image(element, base_url)? {
+            if let Some(img_md) = format_image(document, element, base_url)? {
                 output.push_str(&format!("{}\n\n", img_md));
             }
         }
         "ul" => {
-            for child in element.children() {
-                if let Some(child_element) = ElementRef::wrap(child)
-                    && child_element.value().name() == "li"
-                {
-                    let content = process_paragraph(&child_element, base_url)?;
-                    if !content.trim().is_empty() {
-                        output.push_str(&format!("- {}\n", content));
+            if let Ok(children) = document.element_children(element) {
+                for child_element in children {
+                    if document
+                        .as_element(child_element)
+                        .is_some_and(|e| &**e.local_name() == "li")
+                    {
+                        let content = process_paragraph(document, child_element, base_url)?;
+                        if !content.trim().is_empty() {
+                            output.push_str(&format!("- {}\n", content));
+                        }
                     }
                 }
             }
@@ -148,14 +159,17 @@ pub(super) fn process_element_tree(
         }
         "ol" => {
             let mut counter = 1;
-            for child in element.children() {
-                if let Some(child_element) = ElementRef::wrap(child)
-                    && child_element.value().name() == "li"
-                {
-                    let content = process_paragraph(&child_element, base_url)?;
-                    if !content.trim().is_empty() {
-                        output.push_str(&format!("{}. {}\n", counter, content));
-                        counter += 1;
+            if let Ok(children) = document.element_children(element) {
+                for child_element in children {
+                    if document
+                        .as_element(child_element)
+                        .is_some_and(|e| &**e.local_name() == "li")
+                    {
+                        let content = process_paragraph(document, child_element, base_url)?;
+                        if !content.trim().is_empty() {
+                            output.push_str(&format!("{}. {}\n", counter, content));
+                            counter += 1;
+                        }
                     }
                 }
             }
@@ -164,9 +178,9 @@ pub(super) fn process_element_tree(
         // For container elements, process children
         "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" | "body"
         | "html" => {
-            for child in element.children() {
-                if let Some(child_element) = ElementRef::wrap(child) {
-                    process_element_tree(&child_element, output, base_url)?;
+            if let Ok(children) = document.element_children(element) {
+                for child_element in children {
+                    process_element_tree(document, child_element, output, base_url)?;
                 }
             }
         }
@@ -178,62 +192,75 @@ pub(super) fn process_element_tree(
 }
 
 /// Process a paragraph element, handling inline formatting
-fn process_paragraph(element: &ElementRef, base_url: &str) -> Result<String> {
+fn process_paragraph(document: &Document, element: NodeId, base_url: &str) -> Result<String> {
     let mut content = String::new();
 
     // Recursively process all child nodes to handle nested formatting
-    process_inline_content(element, &mut content, base_url)?;
+    process_inline_content(document, element, &mut content, base_url)?;
 
     // Clean up whitespace and return
     Ok(content.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Process inline content recursively to handle nested formatting properly
-fn process_inline_content(element: &ElementRef, output: &mut String, base_url: &str) -> Result<()> {
-    for node in element.children() {
-        if let Some(child_element) = ElementRef::wrap(node) {
-            match child_element.value().name() {
-                "strong" | "b" => {
-                    output.push_str("**");
-                    process_inline_content(&child_element, output, base_url)?;
-                    output.push_str("**");
-                }
-                "em" | "i" => {
-                    output.push('*');
-                    process_inline_content(&child_element, output, base_url)?;
-                    output.push('*');
-                }
-                "code" => {
-                    output.push('`');
-                    output.push_str(&super::text_extraction::get_text_content(&child_element));
-                    output.push('`');
-                }
-                "a" => {
-                    let text = super::text_extraction::get_text_content(&child_element);
-                    if let Some(href) = child_element.value().attr("href") {
-                        if let Ok(url) = super::resolve_url(href, base_url) {
-                            output.push_str(&format!("[{}]({})", text, url));
-                        } else {
-                            output.push_str(&text);
+fn process_inline_content(
+    document: &Document,
+    element: NodeId,
+    output: &mut String,
+    base_url: &str,
+) -> Result<()> {
+    if let Ok(children) = document.children(element) {
+        for node in children {
+            if let Ok(data) = document.data(node) {
+                match data {
+                    NodeData::Element(child_el) => match &**child_el.local_name() {
+                        "strong" | "b" => {
+                            output.push_str("**");
+                            process_inline_content(document, node, output, base_url)?;
+                            output.push_str("**");
                         }
-                    } else {
-                        output.push_str(&text);
+                        "em" | "i" => {
+                            output.push('*');
+                            process_inline_content(document, node, output, base_url)?;
+                            output.push('*');
+                        }
+                        "code" => {
+                            output.push('`');
+                            output.push_str(&super::text_extraction::get_text_content(
+                                document, node,
+                            ));
+                            output.push('`');
+                        }
+                        "a" => {
+                            let text = super::text_extraction::get_text_content(document, node);
+                            if let Some(href) = child_el.attr("href")
+                                && let Ok(url) = super::resolve_url(href, base_url)
+                            {
+                                output.push_str(&format!("[{}]({})", text, url));
+                            } else {
+                                output.push_str(&text);
+                            }
+                        }
+                        "br" => {
+                            output.push(' ');
+                        }
+                        "span" | "div" => {
+                            // Process content of span/div elements inline
+                            process_inline_content(document, node, output, base_url)?;
+                        }
+                        _ => {
+                            // For other inline elements, just include the text content
+                            output.push_str(&super::text_extraction::get_text_content(
+                                document, node,
+                            ));
+                        }
+                    },
+                    NodeData::Text(text) => {
+                        output.push_str(text);
                     }
-                }
-                "br" => {
-                    output.push(' ');
-                }
-                "span" | "div" => {
-                    // Process content of span/div elements inline
-                    process_inline_content(&child_element, output, base_url)?;
-                }
-                _ => {
-                    // For other inline elements, just include the text content
-                    output.push_str(&super::text_extraction::get_text_content(&child_element));
+                    _ => {}
                 }
             }
-        } else if let Some(text) = node.value().as_text() {
-            output.push_str(text);
         }
     }
 
@@ -241,22 +268,23 @@ fn process_inline_content(element: &ElementRef, output: &mut String, base_url: &
 }
 
 /// Format an image element for markdown
-fn format_image(element: &ElementRef, base_url: &str) -> Result<Option<String>> {
-    if let Some(src) = element.value().attr("src") {
-        if let Ok(resolved_url) = super::resolve_url(src, base_url) {
-            let alt = element.value().attr("alt").unwrap_or("");
-            let title = element.value().attr("title").unwrap_or("");
+fn format_image(document: &Document, element: NodeId, base_url: &str) -> Result<Option<String>> {
+    let Some(el_data) = document.as_element(element) else {
+        return Ok(None);
+    };
+    if let Some(src) = el_data.attr("src")
+        && let Ok(resolved_url) = super::resolve_url(src, base_url)
+    {
+        let alt = el_data.attr("alt").unwrap_or("");
+        let title = el_data.attr("title").unwrap_or("");
 
-            let markdown = if !title.is_empty() {
-                format!("![{}]({} \"{}\")", alt, resolved_url, title)
-            } else {
-                format!("![{}]({})", alt, resolved_url)
-            };
-
-            Ok(Some(markdown))
+        let markdown = if !title.is_empty() {
+            format!("![{}]({} \"{}\")", alt, resolved_url, title)
         } else {
-            Ok(None)
-        }
+            format!("![{}]({})", alt, resolved_url)
+        };
+
+        Ok(Some(markdown))
     } else {
         Ok(None)
     }

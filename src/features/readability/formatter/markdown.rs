@@ -1,23 +1,24 @@
 // Markdown conversion and formatting
 
 use anyhow::Result;
-use scraper::{Html, Selector};
+use thalora_dom::Document;
 
 /// Convert HTML to markdown format
-pub(super) fn to_markdown(html: &Html, base_url: &str) -> Result<String> {
+pub(super) fn to_markdown(document: &Document, base_url: &str) -> Result<String> {
     let mut markdown = String::new();
+    let doc_root = document.document();
 
-    // Find the root content element (body or main content area)
-    let root_element = if let Ok(body_selector) = Selector::parse("body") {
-        html.select(&body_selector)
-            .next()
-            .unwrap_or_else(|| html.root_element())
-    } else {
-        html.root_element()
-    };
+    // Find the root content element (body or document element)
+    let root_element = document
+        .query_selector(doc_root, "body")
+        .ok()
+        .flatten()
+        .or_else(|| document.document_element());
 
-    // Process the content tree in document order
-    super::html_processing::process_element_tree(&root_element, &mut markdown, base_url)?;
+    if let Some(root_el) = root_element {
+        // Process the content tree in document order
+        super::html_processing::process_element_tree(document, root_el, &mut markdown, base_url)?;
+    }
 
     // Clean up excessive whitespace
     let cleaned = super::text_extraction::remove_extra_newlines(&markdown);

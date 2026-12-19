@@ -30,6 +30,10 @@ impl BrowserTools {
                 .get("diff")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            include_boxes: params
+                .get("include_boxes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         };
         let focus_ref = params
             .get("focus_ref")
@@ -111,6 +115,10 @@ impl BrowserTools {
             height: dimension("height", defaults.height, 240, 4000),
             full_page: params
                 .get("full_page")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            annotate_refs: params
+                .get("annotate_refs")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         };

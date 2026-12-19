@@ -120,7 +120,7 @@ impl McpServer {
         };
 
         let mut extractor = crate::features::readability::ReadabilityExtractor::new();
-        let document = scraper::Html::parse_document(&html_content);
+        let document = thalora_dom::Document::parse_html(&html_content);
 
         let options = crate::features::readability::ExtractionOptions {
             base_url: url.unwrap_or("").to_string(),

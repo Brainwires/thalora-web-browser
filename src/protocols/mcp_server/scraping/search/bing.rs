@@ -1,6 +1,6 @@
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose};
-use scraper::{Html, Selector};
+use thalora_dom::Document;
 
 use crate::protocols::mcp_server::scraping::types::{
     ImageSearchResult, ImageSearchResults, SearchResult, SearchResults,
@@ -42,7 +42,7 @@ pub fn parse_results(html: &str, query: &str, num_results: usize) -> Result<Sear
     );
     tracing::debug!("First 500 chars: {}", &html[..html.len().min(500)]);
 
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // Modern Bing result selectors - updated for current Bing structure
@@ -54,8 +54,8 @@ pub fn parse_results(html: &str, query: &str, num_results: usize) -> Result<Sear
     ];
 
     for selector_str in &main_selectors {
-        if let Ok(selector) = Selector::parse(selector_str) {
-            for element in document.select(&selector) {
+        if let Ok(elements) = document.query_selector_all(document.document(), selector_str) {
+            for element in elements {
                 if results.len() >= num_results {
                     break;
                 }
@@ -89,9 +89,9 @@ pub fn parse_results(html: &str, query: &str, num_results: usize) -> Result<Sear
                     "p",
                 ];
 
-                let title = extract_generic_title(&element, &title_selectors);
-                let mut url = extract_generic_url(&element, &url_selectors);
-                let snippet = extract_generic_snippet(&element, &snippet_selectors);
+                let title = extract_generic_title(&document, element, &title_selectors);
+                let mut url = extract_generic_url(&document, element, &url_selectors);
+                let snippet = extract_generic_snippet(&document, element, &snippet_selectors);
 
                 // Clean up Bing redirect URLs
                 if url.starts_with("https://www.bing.com/ck/a?") || url.contains("&u=a1aHR0") {
@@ -167,7 +167,7 @@ pub fn parse_image_results(
     query: &str,
     num_results: usize,
 ) -> Result<ImageSearchResults> {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // Bing Images selectors
@@ -180,17 +180,17 @@ pub fn parse_image_results(
     ];
 
     for selector_str in &selectors {
-        if let Ok(selector) = Selector::parse(selector_str) {
-            for element in document.select(&selector) {
+        if let Ok(elements) = document.query_selector_all(document.document(), selector_str) {
+            for element in elements {
                 if results.len() >= num_results {
                     break;
                 }
 
-                let image_url = element
-                    .value()
-                    .attr("src")
-                    .or_else(|| element.value().attr("data-src"))
-                    .unwrap_or("");
+                let Some(el) = document.as_element(element) else {
+                    continue;
+                };
+
+                let image_url = el.attr("src").or_else(|| el.attr("data-src")).unwrap_or("");
 
                 // Skip empty and placeholder images
                 if image_url.is_empty()
@@ -200,10 +200,9 @@ pub fn parse_image_results(
                     continue;
                 }
 
-                let title = element
-                    .value()
+                let title = el
                     .attr("alt")
-                    .or_else(|| element.value().attr("title"))
+                    .or_else(|| el.attr("title"))
                     .unwrap_or("")
                     .to_string();
 

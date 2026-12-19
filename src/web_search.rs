@@ -10,6 +10,7 @@ use reqwest::header::{
     USER_AGENT,
 };
 use serde::{Deserialize, Serialize};
+use thalora_dom::{Document, NodeId};
 
 /// Search result item
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,18 +216,18 @@ async fn search_startpage(
 }
 
 fn parse_duckduckgo_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = scraper::Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
-    if let Ok(selector) = scraper::Selector::parse(".result__body") {
-        for (i, element) in document.select(&selector).enumerate() {
+    if let Ok(elements) = document.query_selector_all(document.document(), ".result__body") {
+        for (i, element) in elements.into_iter().enumerate() {
             if i >= num_results {
                 break;
             }
 
-            let title = extract_text(&element, ".result__title a, .result__a");
-            let url = extract_href(&element, ".result__title a, .result__a");
-            let snippet = extract_text(&element, ".result__snippet");
+            let title = extract_text(&document, element, ".result__title a, .result__a");
+            let url = extract_href(&document, element, ".result__title a, .result__a");
+            let snippet = extract_text(&document, element, ".result__snippet");
 
             if !title.is_empty() && !url.is_empty() {
                 results.push(SearchResult {
@@ -248,18 +249,18 @@ fn parse_duckduckgo_results(html: &str, query: &str, num_results: usize) -> Resu
 }
 
 fn parse_bing_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = scraper::Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
-    if let Ok(selector) = scraper::Selector::parse("li.b_algo") {
-        for (i, element) in document.select(&selector).enumerate() {
+    if let Ok(elements) = document.query_selector_all(document.document(), "li.b_algo") {
+        for (i, element) in elements.into_iter().enumerate() {
             if i >= num_results {
                 break;
             }
 
-            let title = extract_text(&element, "h2 a");
-            let url = extract_href(&element, "h2 a");
-            let snippet = extract_text(&element, ".b_caption p, .b_algoSlug");
+            let title = extract_text(&document, element, "h2 a");
+            let url = extract_href(&document, element, "h2 a");
+            let snippet = extract_text(&document, element, ".b_caption p, .b_algoSlug");
 
             if !title.is_empty() && !url.is_empty() {
                 results.push(SearchResult {
@@ -281,22 +282,22 @@ fn parse_bing_results(html: &str, query: &str, num_results: usize) -> Result<Sea
 }
 
 fn parse_google_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = scraper::Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // Try multiple selectors as Google changes their HTML frequently
     let selectors = ["div.g", ".tF2Cxc", ".Gx5Zad"];
 
     for sel_str in &selectors {
-        if let Ok(selector) = scraper::Selector::parse(sel_str) {
-            for element in document.select(&selector) {
+        if let Ok(elements) = document.query_selector_all(document.document(), sel_str) {
+            for element in elements {
                 if results.len() >= num_results {
                     break;
                 }
 
-                let title = extract_text(&element, "h3");
-                let url = extract_href(&element, "a");
-                let snippet = extract_text(&element, ".VwiC3b, .IsZvec, .st");
+                let title = extract_text(&document, element, "h3");
+                let url = extract_href(&document, element, "a");
+                let snippet = extract_text(&document, element, ".VwiC3b, .IsZvec, .st");
 
                 if !title.is_empty()
                     && !url.is_empty()
@@ -326,18 +327,18 @@ fn parse_google_results(html: &str, query: &str, num_results: usize) -> Result<S
 }
 
 fn parse_startpage_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = scraper::Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
-    if let Ok(selector) = scraper::Selector::parse(".w-gl__result") {
-        for (i, element) in document.select(&selector).enumerate() {
+    if let Ok(elements) = document.query_selector_all(document.document(), ".w-gl__result") {
+        for (i, element) in elements.into_iter().enumerate() {
             if i >= num_results {
                 break;
             }
 
-            let title = extract_text(&element, ".w-gl__result-title");
-            let url = extract_href(&element, "a.w-gl__result-url");
-            let snippet = extract_text(&element, ".w-gl__description");
+            let title = extract_text(&document, element, ".w-gl__result-title");
+            let url = extract_href(&document, element, "a.w-gl__result-url");
+            let snippet = extract_text(&document, element, ".w-gl__description");
 
             if !title.is_empty() && !url.is_empty() {
                 results.push(SearchResult {
@@ -358,19 +359,19 @@ fn parse_startpage_results(html: &str, query: &str, num_results: usize) -> Resul
     })
 }
 
-fn extract_text(element: &scraper::ElementRef, selector: &str) -> String {
-    if let Ok(sel) = scraper::Selector::parse(selector)
-        && let Some(el) = element.select(&sel).next()
-    {
-        return el.text().collect::<Vec<_>>().join(" ").trim().to_string();
+fn extract_text(doc: &Document, element: NodeId, selector: &str) -> String {
+    if let Ok(Some(el)) = doc.query_selector(element, selector) {
+        return doc
+            .descendant_texts(el)
+            .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+            .unwrap_or_default();
     }
     String::new()
 }
 
-fn extract_href(element: &scraper::ElementRef, selector: &str) -> String {
-    if let Ok(sel) = scraper::Selector::parse(selector)
-        && let Some(el) = element.select(&sel).next()
-        && let Some(href) = el.value().attr("href")
+fn extract_href(doc: &Document, element: NodeId, selector: &str) -> String {
+    if let Ok(Some(el)) = doc.query_selector(element, selector)
+        && let Some(href) = doc.as_element(el).and_then(|e| e.attr("href"))
     {
         return href.to_string();
     }

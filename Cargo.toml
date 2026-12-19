@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/thalora-dom",
+    "crates/thalora-render",
     "crates/thalora-webrtc",
     "vfs",
     "shared/thalora-constants",
@@ -36,10 +37,9 @@ tokio = { version = "1", features = ["full"], optional = true }
 # HTTP client (native only)
 reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots", "gzip", "brotli", "deflate", "cookies", "http2", "stream", "multipart", "blocking"], default-features = false, optional = true }
 
-# HTML parsing. The current page is a live `thalora-dom` document; scraper
-# is still used by the layout engine, readability and the search/extraction
-# parsers that read serialized HTML (TODO(a3): move them to thalora-dom).
+# HTML parsing & rendering (100% live thalora-dom + thalora-render; no scraper/kuchikiki)
 thalora-dom = { path = "crates/thalora-dom" }
+thalora-render = { path = "crates/thalora-render" }
 
 # Page JavaScript: the Brainwires deno fork's V8 page runtime (ext/web_page,
 # branch thalora/web-page). Keep the rev in sync with scripts/deno-fork.rev
@@ -49,21 +49,9 @@ thalora-dom = { path = "crates/thalora-dom" }
 # archive is built against the custom libc++). See docs/A3_V8_LINK_NOTES.md.
 deno_web_page = { git = "https://github.com/Brainwires/deno", rev = "9d26c03843c00be6688ecd5fc01c5427fa6fc87d", optional = true }
 deno_core = { git = "https://github.com/Brainwires/deno", rev = "9d26c03843c00be6688ecd5fc01c5427fa6fc87d", default-features = false, features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"], optional = true }
-scraper = "0.24"
-kuchikiki = "0.8"
 
-# CSS parsing and layout
-lightningcss = "1.0.0-alpha.67"
-taffy = "0.5"
-cosmic-text = "0.14"
-
-# Image processing
-image = { version = "0.25", features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
-
-# 2D Graphics rendering (Phase 3: Canvas)
+# 2D Graphics pixmap type
 tiny-skia = "0.11"
-fontdb = "0.16"
-rustybuzz = "0.12"
 
 # Signal handling (Unix crash handler)
 libc = "0.2"
@@ -99,9 +87,6 @@ clap = { version = "4.0", features = ["derive"], optional = true }
 
 # Regex for JavaScript processing
 regex = "1.10"
-
-# HTML escaping
-html-escape = "0.2"
 
 # UUID generation for WebSocket connections
 uuid = { version = "1.0", features = ["v4", "js"] }

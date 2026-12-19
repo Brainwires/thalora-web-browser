@@ -4,12 +4,13 @@
 // by scoring DOM nodes based on text density, semantic HTML, and other factors.
 // Based on Mozilla's Readability algorithm and similar implementations.
 
-use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use thalora_dom::{Document, NodeId, Selector};
 
 /// Individual content score components
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContentScore {
     /// Ratio of text to HTML tags (higher is better)
     pub text_density: f32,
@@ -26,7 +27,7 @@ pub struct ContentScore {
 }
 
 /// Scoring metrics for the entire extraction process
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScoringMetrics {
     /// Number of nodes evaluated
     pub nodes_evaluated: u32,
@@ -81,19 +82,22 @@ impl ContentScorer {
     }
 
     /// Score all potential content nodes in the document
-    pub fn score_nodes<'a>(
+    pub fn score_nodes(
         &mut self,
-        html: &'a Html,
-    ) -> (Vec<(ElementRef<'a>, ContentScore)>, ScoringMetrics) {
+        document: &Document,
+    ) -> (Vec<(NodeId, ContentScore)>, ScoringMetrics) {
         let mut scored_nodes = Vec::new();
         let mut total_score = 0.0;
         let mut viable_count = 0;
         let mut best_score: f32 = 0.0;
+        let root = document.document();
 
         // Get candidate elements - focus on containers that might hold content
-        if let Ok(candidate_selector) = Selector::parse("div, article, section, main, aside, p") {
-            for element in html.select(&candidate_selector) {
-                let score = self.score_element(&element);
+        if let Ok(candidate_selector) = Selector::parse("div, article, section, main, aside, p")
+            && let Ok(elements) = document.select_all(root, &candidate_selector)
+        {
+            for element in elements {
+                let score = self.score_element(document, element);
 
                 if score.final_score > 0.1 {
                     // Minimum threshold
@@ -115,7 +119,11 @@ impl ContentScorer {
         };
 
         // Sort by score (highest first)
-        scored_nodes.sort_by(|a, b| b.1.final_score.partial_cmp(&a.1.final_score).unwrap());
+        scored_nodes.sort_by(|a, b| {
+            b.1.final_score
+                .partial_cmp(&a.1.final_score)
+                .unwrap_or(Ordering::Equal)
+        });
 
         let metrics = ScoringMetrics {
             nodes_evaluated: node_count,
@@ -128,65 +136,35 @@ impl ContentScorer {
     }
 
     /// Score a single element based on multiple factors
-    fn score_element(&mut self, element: &ElementRef) -> ContentScore {
-        // Generate cache key based on element position and tag
-        let cache_key = format!(
-            "{}_{}",
-            element.value().name(),
-            element.text().collect::<String>().len()
-        );
+    fn score_element(&mut self, document: &Document, element: NodeId) -> ContentScore {
+        // Generate cache key based on element tag and text length
+        let tag_name = document
+            .as_element(element)
+            .map_or("", |e| &**e.local_name());
+        let text_len = document
+            .text_content(element)
+            .ok()
+            .flatten()
+            .map_or(0, |t| t.len());
+        let cache_key = format!("{}_{}", tag_name, text_len);
 
         if let Some(cached_score) = self.score_cache.get(&cache_key) {
             return cached_score.clone();
         }
 
-        let text_content = element.text().collect::<String>();
-
-        // Skip if text is too short
-        if text_content.len() < self.min_text_length {
-            let score = ContentScore {
-                text_density: 0.0,
-                paragraph_count: 0,
-                link_density: 1.0, // Maximum penalty
-                semantic_weight: 0.0,
-                class_weight: 0.0,
-                final_score: 0.0,
-            };
-            self.score_cache.insert(cache_key, score.clone());
-            return score;
-        }
-
-        let text_density = self.calculate_text_density(element);
-        let paragraph_count = self.count_paragraphs(element);
-        let link_density = self.calculate_link_density(element);
-        let semantic_weight = self.calculate_semantic_weight(element);
-        let class_weight = self.calculate_class_weight(element);
-
-        // Combine scores with weights
-        let final_score = (text_density * self.weights.text_density
-            + (paragraph_count as f32 / 10.0).min(1.0) * self.weights.paragraph_count
-            + link_density * self.weights.link_density
-            + semantic_weight * self.weights.semantic_weight
-            + class_weight * self.weights.class_weight)
-            .clamp(0.0, 1.0);
-
-        let score = ContentScore {
-            text_density,
-            paragraph_count,
-            link_density,
-            semantic_weight,
-            class_weight,
-            final_score,
-        };
-
+        let score = self.calculate_element_score(document, element);
         self.score_cache.insert(cache_key, score.clone());
         score
     }
 
     /// Calculate text density: ratio of text characters to HTML characters
-    fn calculate_text_density(&self, element: &ElementRef) -> f32 {
-        let text_content = element.text().collect::<String>();
-        let html_content = element.html();
+    fn calculate_text_density(&self, document: &Document, element: NodeId) -> f32 {
+        let text_content = document
+            .text_content(element)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let html_content = document.outer_html(element).unwrap_or_default();
 
         let text_length = text_content.len() as f32;
         let html_length = html_content.len() as f32;
@@ -199,17 +177,25 @@ impl ContentScorer {
     }
 
     /// Count paragraph elements within this element
-    fn count_paragraphs(&self, element: &ElementRef) -> u32 {
-        if let Ok(p_selector) = Selector::parse("p") {
-            element.select(&p_selector).count() as u32
-        } else {
-            0
-        }
+    fn count_paragraphs(&self, document: &Document, element: NodeId) -> u32 {
+        let self_is_p = u32::from(
+            document
+                .as_element(element)
+                .is_some_and(|e| &**e.local_name() == "p"),
+        );
+        let descendants = document
+            .query_selector_all(element, "p")
+            .map_or(0, |v| v.len() as u32);
+        self_is_p + descendants
     }
 
     /// Calculate link density: ratio of link text to total text
-    fn calculate_link_density(&self, element: &ElementRef) -> f32 {
-        let total_text = element.text().collect::<String>();
+    fn calculate_link_density(&self, document: &Document, element: NodeId) -> f32 {
+        let total_text = document
+            .text_content(element)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let total_text_len = total_text.len() as f32;
 
         if total_text_len == 0.0 {
@@ -217,9 +203,11 @@ impl ContentScorer {
         }
 
         let mut link_text_len = 0.0;
-        if let Ok(link_selector) = Selector::parse("a") {
-            for link in element.select(&link_selector) {
-                link_text_len += link.text().collect::<String>().len() as f32;
+        if let Ok(links) = document.query_selector_all(element, "a") {
+            for link in links {
+                if let Some(text) = document.text_content(link).ok().flatten() {
+                    link_text_len += text.len() as f32;
+                }
             }
         }
 
@@ -227,19 +215,22 @@ impl ContentScorer {
     }
 
     /// Calculate semantic weight based on HTML5 semantic elements
-    fn calculate_semantic_weight(&self, element: &ElementRef) -> f32 {
-        match element.value().name() {
+    fn calculate_semantic_weight(&self, document: &Document, element: NodeId) -> f32 {
+        let Some(el_data) = document.as_element(element) else {
+            return 0.3;
+        };
+        match &**el_data.local_name() {
             "article" => 0.8,
             "main" => 0.7,
             "section" => 0.5,
             "div" => {
                 // Check for content-indicating ID/class
-                if let Some(id) = element.value().attr("id")
+                if let Some(id) = el_data.attr("id")
                     && self.is_content_indicator(id)
                 {
                     return 0.6;
                 }
-                if let Some(class) = element.value().attr("class")
+                if let Some(class) = el_data.attr("class")
                     && self.is_content_indicator(class)
                 {
                     return 0.6;
@@ -255,16 +246,19 @@ impl ContentScorer {
     }
 
     /// Calculate class weight based on class and ID names
-    fn calculate_class_weight(&self, element: &ElementRef) -> f32 {
+    fn calculate_class_weight(&self, document: &Document, element: NodeId) -> f32 {
+        let Some(el_data) = document.as_element(element) else {
+            return 0.0;
+        };
         let mut weight = 0.0;
 
         // Check ID attribute
-        if let Some(id) = element.value().attr("id") {
+        if let Some(id) = el_data.attr("id") {
             weight += self.classify_attribute_value(id);
         }
 
         // Check class attribute
-        if let Some(class) = element.value().attr("class") {
+        if let Some(class) = el_data.attr("class") {
             weight += self.classify_attribute_value(class);
         }
 
@@ -350,24 +344,24 @@ impl ContentScorer {
     }
 
     /// Find the best content node
-    pub fn find_best_content_node<'a>(
+    pub fn find_best_content_node(
         &mut self,
-        html: &'a Html,
-    ) -> Option<(ElementRef<'a>, ContentScore)> {
-        let (scored_nodes, _) = self.score_nodes(html);
-
-        if scored_nodes.is_empty() {
-            return None;
-        }
+        document: &Document,
+    ) -> Option<(NodeId, ContentScore)> {
+        let (scored_nodes, _) = self.score_nodes(document);
 
         // Get the highest scoring node - for now, we'll use this directly
         // Parent expansion can be handled in the extractor if needed
-        scored_nodes.first().cloned()
+        scored_nodes.into_iter().next()
     }
 
     /// Calculate score for an element without caching (helper method)
-    fn calculate_element_score(&self, element: &ElementRef) -> ContentScore {
-        let text_content = element.text().collect::<String>();
+    fn calculate_element_score(&self, document: &Document, element: NodeId) -> ContentScore {
+        let text_content = document
+            .text_content(element)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
         // Skip if text is too short
         if text_content.len() < self.min_text_length {
@@ -381,11 +375,11 @@ impl ContentScorer {
             };
         }
 
-        let text_density = self.calculate_text_density(element);
-        let paragraph_count = self.count_paragraphs(element);
-        let link_density = self.calculate_link_density(element);
-        let semantic_weight = self.calculate_semantic_weight(element);
-        let class_weight = self.calculate_class_weight(element);
+        let text_density = self.calculate_text_density(document, element);
+        let paragraph_count = self.count_paragraphs(document, element);
+        let link_density = self.calculate_link_density(document, element);
+        let semantic_weight = self.calculate_semantic_weight(document, element);
+        let class_weight = self.calculate_class_weight(document, element);
 
         // Combine scores with weights
         let final_score = (text_density * self.weights.text_density
@@ -406,8 +400,8 @@ impl ContentScorer {
     }
 
     /// Get scoring metrics for analysis
-    pub fn get_metrics(&mut self, html: &Html) -> ScoringMetrics {
-        let (_, metrics) = self.score_nodes(html);
+    pub fn get_metrics(&mut self, document: &Document) -> ScoringMetrics {
+        let (_, metrics) = self.score_nodes(document);
         metrics
     }
 
@@ -420,29 +414,5 @@ impl ContentScorer {
 impl Default for ContentScorer {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Default for ContentScore {
-    fn default() -> Self {
-        Self {
-            text_density: 0.0,
-            paragraph_count: 0,
-            link_density: 0.0,
-            semantic_weight: 0.0,
-            class_weight: 0.0,
-            final_score: 0.0,
-        }
-    }
-}
-
-impl Default for ScoringMetrics {
-    fn default() -> Self {
-        Self {
-            nodes_evaluated: 0,
-            best_score: 0.0,
-            average_score: 0.0,
-            viable_nodes: 0,
-        }
     }
 }

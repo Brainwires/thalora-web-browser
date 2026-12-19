@@ -6,8 +6,8 @@
 // - Structured JSON: Hierarchical data with metadata
 
 use anyhow::{Context, Result};
-use scraper::Html;
 use serde::{Deserialize, Serialize};
+use thalora_dom::Document;
 use url::Url;
 
 mod html_processing;
@@ -49,20 +49,20 @@ impl ContentFormatter {
     /// Format content according to the specified format
     pub fn format(
         &self,
-        html: &Html,
+        document: &Document,
         format: &OutputFormat,
         include_metadata: bool,
     ) -> Result<FormattedContent> {
         let mut metadata = if include_metadata {
-            self.extract_metadata(html)?
+            self.extract_metadata(document)?
         } else {
             ContentMetadata::default()
         };
 
         let content = match format {
-            OutputFormat::Markdown => self.to_markdown(html)?,
-            OutputFormat::Text => self.to_text(html)?,
-            OutputFormat::Structured => self.to_structured(html)?,
+            OutputFormat::Markdown => self.to_markdown(document)?,
+            OutputFormat::Text => self.to_text(document)?,
+            OutputFormat::Structured => self.to_structured(document)?,
         };
 
         // Calculate reading metrics if metadata is included
@@ -70,7 +70,7 @@ impl ContentFormatter {
             let text_content = if matches!(format, OutputFormat::Text) {
                 content.clone()
             } else {
-                self.to_text(html)?
+                self.to_text(document)?
             };
             metadata.word_count = text_content.split_whitespace().count() as u32;
             metadata.reading_time_minutes = (metadata.word_count / 200).max(1); // 200 WPM average
@@ -84,23 +84,23 @@ impl ContentFormatter {
     }
 
     /// Convert HTML to markdown format
-    fn to_markdown(&self, html: &Html) -> Result<String> {
-        markdown::to_markdown(html, &self.base_url)
+    fn to_markdown(&self, document: &Document) -> Result<String> {
+        markdown::to_markdown(document, &self.base_url)
     }
 
     /// Convert HTML to plain text
-    fn to_text(&self, html: &Html) -> Result<String> {
-        text_extraction::to_text(html)
+    fn to_text(&self, document: &Document) -> Result<String> {
+        text_extraction::to_text(document)
     }
 
     /// Convert HTML to structured JSON
-    fn to_structured(&self, html: &Html) -> Result<String> {
-        html_processing::to_structured(html, &self.base_url)
+    fn to_structured(&self, document: &Document) -> Result<String> {
+        html_processing::to_structured(document, &self.base_url)
     }
 
     /// Extract metadata from the HTML document
-    fn extract_metadata(&self, html: &Html) -> Result<ContentMetadata> {
-        metadata::extract_metadata(html, &self.base_url)
+    fn extract_metadata(&self, document: &Document) -> Result<ContentMetadata> {
+        metadata::extract_metadata(document, &self.base_url)
     }
 }
 

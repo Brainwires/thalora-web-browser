@@ -83,6 +83,9 @@ pub struct SnapshotOptions {
     /// Return only changes since the previous snapshot of the same page and scope.
     /// Falls back to a full snapshot if no prior baseline exists.
     pub diff: bool,
+    /// Append layout bounding boxes `[box=x,y,w,h]` (and `[offscreen]` when
+    /// outside the viewport) computed directly from the live DOM via `thalora-render`.
+    pub include_boxes: bool,
 }
 
 impl Default for SnapshotOptions {
@@ -91,6 +94,7 @@ impl Default for SnapshotOptions {
             max_tokens: 4000,
             interactive_only: false,
             diff: false,
+            include_boxes: false,
         }
     }
 }
@@ -191,6 +195,27 @@ impl RefTable {
         let node = self.resolve_node(page, r, doc)?;
         Ok(css_path(doc, node))
     }
+
+    /// Returns all currently issued `(ref_label, NodeId)` pairs for `page`
+    /// sorted by ref index.
+    pub fn entries(&self, page: &str) -> Vec<(String, NodeId)> {
+        if self.page.as_deref() != Some(page) {
+            return Vec::new();
+        }
+        let mut out: Vec<(u32, String, NodeId)> = self
+            .by_ref
+            .iter()
+            .map(|(k, v)| {
+                let num = k
+                    .strip_prefix('e')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(u32::MAX);
+                (num, k.clone(), v.node)
+            })
+            .collect();
+        out.sort_by_key(|(num, _, _)| *num);
+        out.into_iter().map(|(_, k, node)| (k, node)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +281,7 @@ pub fn build_snapshot_with_state(
         },
     };
 
-    build_snapshot_from_root(doc, root, table, options, live)
+    build_snapshot_from_root(doc, root, table, options, live, None)
 }
 
 fn build_snapshot_from_root(
@@ -265,9 +290,10 @@ fn build_snapshot_from_root(
     table: &mut RefTable,
     options: SnapshotOptions,
     live: &LiveForms,
+    layout: Option<&thalora_render::LayoutTree>,
 ) -> Result<Snapshot, String> {
     let mut lines = Vec::new();
-    walk(root, doc, 0, table, options, live, &mut lines);
+    walk(root, doc, 0, table, options, live, layout, &mut lines);
 
     let max_chars = options.max_tokens.saturating_mul(4);
     let (rendered_lines, full_snapshot) = render_lines(lines, max_chars);
@@ -294,6 +320,7 @@ fn build_snapshot_from_root(
     Ok(full_snapshot)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     el: NodeId,
     doc: &Document,
@@ -301,6 +328,7 @@ fn walk(
     table: &mut RefTable,
     options: SnapshotOptions,
     live: &LiveForms,
+    layout: Option<&thalora_render::LayoutTree>,
     lines: &mut Vec<Line>,
 ) {
     let Some(data) = doc.as_element(el) else {
@@ -308,6 +336,11 @@ fn walk(
     };
     let tag = &**data.local_name();
     if SKIP_TAGS.contains(&tag) || is_hidden(doc, el) {
+        return;
+    }
+    if let Some(tree) = layout
+        && !tree.is_node_visible(el)
+    {
         return;
     }
     let attrs = attr_map(doc, el);
@@ -336,6 +369,21 @@ fn walk(
         if interactive {
             let r = table.ref_for(el, tag);
             line.push_str(&format!(" [ref={r}]"));
+        }
+        if options.include_boxes
+            && let Some(tree) = layout
+            && let Some(rect) = tree.rect_of(el)
+        {
+            line.push_str(&format!(
+                " [box={},{},{},{}]",
+                rect.x.round() as i32,
+                rect.y.round() as i32,
+                rect.width.round() as i32,
+                rect.height.round() as i32
+            ));
+            if !tree.is_in_viewport(el) {
+                line.push_str(" [offscreen]");
+            }
         }
         lines.push(Line {
             depth,
@@ -370,7 +418,7 @@ fn walk(
         Err(_) => return,
     };
     for child in children {
-        walk(child, doc, child_depth, table, options, live, lines);
+        walk(child, doc, child_depth, table, options, live, layout, lines);
     }
 }
 
@@ -815,6 +863,9 @@ impl super::HeadlessWebBrowser {
         // On a page running JavaScript, values and checkedness are state of
         // the controls, not markup
         let live = self.page.live_form_states();
+        let external_css = &self.external_stylesheets;
+        let render_engine = &self.render_engine;
+        let media = self.media_context();
         let refs = &mut self.snapshot_refs;
         self.page
             .with_doc(|doc| {
@@ -834,7 +885,12 @@ impl super::HeadlessWebBrowser {
                         }
                     },
                 };
-                build_snapshot_from_root(doc, root, refs, options, &live)
+                let layout = if options.include_boxes {
+                    Some(render_engine.layout(doc, external_css, media))
+                } else {
+                    None
+                };
+                build_snapshot_from_root(doc, root, refs, options, &live, layout.as_ref())
             })
             .map_err(|e| anyhow::anyhow!(e))
     }
@@ -1111,6 +1167,7 @@ mod tests {
                 max_tokens: 80,
                 interactive_only: false,
                 diff: false,
+                include_boxes: false,
             },
         );
         assert!(s.truncated, "{}", s.text);
@@ -1154,6 +1211,42 @@ mod tests {
         );
         assert!(
             snap.text.contains(r#"button "Follow" [ref=e1]"#),
+            "{}",
+            snap.text
+        );
+        assert_eq!(snap.ref_count, 1);
+    }
+
+    #[test]
+    fn snapshot_with_layout_filters_css_hidden_and_emits_boxes() {
+        let doc = Document::parse_html(
+            r#"<!DOCTYPE html><html><head><style>
+                .secret { display: none; }
+                #buy { width: 120px; height: 40px; }
+            </style></head><body>
+                <button class="secret">Hidden Trap</button>
+                <button id="buy">Buy</button>
+            </body></html>"#,
+        );
+        let engine = thalora_render::RenderEngine::new();
+        let layout = engine.layout(&doc, &[], thalora_render::MediaContext::default());
+        let mut table = RefTable::default();
+        table.enter_page("layout-1");
+        let snap = build_snapshot_from_root(
+            &doc,
+            doc.document_element().unwrap(),
+            &mut table,
+            SnapshotOptions {
+                include_boxes: true,
+                ..SnapshotOptions::default()
+            },
+            &LiveForms::new(),
+            Some(&layout),
+        )
+        .unwrap();
+        assert!(!snap.text.contains("Hidden Trap"), "{}", snap.text);
+        assert!(
+            snap.text.contains(r#"button "Buy" [ref=e1] [box="#),
             "{}",
             snap.text
         );

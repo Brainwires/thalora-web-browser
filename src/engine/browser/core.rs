@@ -48,6 +48,12 @@ pub struct HeadlessWebBrowser {
     pub(super) snapshot_refs: super::snapshot::RefTable,
     /// Whether pages run JavaScript, and with which limits.
     pub(super) js_settings: super::page_js::JsSettings,
+    /// Live DOM rendering engine (CSS Cascade 5, Taffy layout, DisplayList, rasterizer).
+    pub(super) render_engine: thalora_render::RenderEngine,
+    /// Current viewport dimensions and color scheme for media queries & layout.
+    pub(super) viewport_width: f32,
+    pub(super) viewport_height: f32,
+    pub(super) dark_mode: bool,
 }
 
 impl HeadlessWebBrowser {
@@ -115,6 +121,10 @@ impl HeadlessWebBrowser {
             nosniff: false,
             snapshot_refs: Default::default(),
             js_settings: super::page_js::JsSettings::from_env(),
+            render_engine: thalora_render::RenderEngine::new(),
+            viewport_width: 1280.0,
+            viewport_height: 800.0,
+            dark_mode: false,
         };
 
         Rc::new(Mutex::new(browser))
@@ -247,8 +257,48 @@ impl HeadlessWebBrowser {
         })
     }
 
-    /// Render the current page to PNG with the built-in layout engine
-    /// (including fetched external stylesheets).
+    /// Current media context for CSS cascade & layout.
+    pub fn media_context(&self) -> thalora_render::MediaContext {
+        thalora_render::MediaContext {
+            viewport_width: self.viewport_width,
+            viewport_height: self.viewport_height,
+            dark_mode: self.dark_mode,
+            device_pixel_ratio: 1.0,
+        }
+    }
+
+    /// Update viewport dimensions (CSS pixels).
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        self.viewport_width = width.max(1.0);
+        self.viewport_height = height.max(1.0);
+    }
+
+    /// Toggle `prefers-color-scheme: dark`.
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        self.dark_mode = dark;
+    }
+
+    /// Mutable access to the render engine (e.g. decoded image cache or scroll offsets).
+    pub fn render_engine_mut(&mut self) -> &mut thalora_render::RenderEngine {
+        &mut self.render_engine
+    }
+
+    /// Compute layout directly over the live `thalora_dom::Document` and hit-test `(x, y)`.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<thalora_render::HitResult> {
+        if self.page.is_empty() {
+            return None;
+        }
+        let media = self.media_context();
+        self.page.with_doc(|doc| {
+            let tree = self
+                .render_engine
+                .layout(doc, &self.external_stylesheets, media);
+            thalora_render::hit_test(&tree, x, y)
+        })
+    }
+
+    /// Render the current page directly from the live `thalora_dom::Document` to PNG
+    /// (with decoded images and optional Set-of-Mark `[eN]` ref annotations).
     pub fn screenshot_png(
         &mut self,
         options: crate::engine::renderer::paint::ScreenshotOptions,
@@ -256,15 +306,40 @@ impl HeadlessWebBrowser {
         if self.page.is_empty() {
             return Err(anyhow::anyhow!("No page loaded. Navigate to a page first."));
         }
-        // TODO(a3): the layout engine still parses HTML with scraper, so it
-        // gets the serialized live document.
-        let layout = crate::engine::renderer::page_layout::compute_page_layout_with_css(
-            &self.page.to_html(),
-            options.width as f32,
-            options.height as f32,
-            &self.external_stylesheets,
-        )?;
-        crate::engine::renderer::paint::render_png(&layout, options)
+        let page_key = self.page.version_key();
+        if options.annotate_refs && self.snapshot_refs.entries(&page_key).is_empty() {
+            let _ = self.snapshot(super::snapshot::SnapshotOptions::default(), None);
+        }
+        let media = thalora_render::MediaContext {
+            viewport_width: options.width as f32,
+            viewport_height: options.height as f32,
+            dark_mode: self.dark_mode,
+            device_pixel_ratio: 1.0,
+        };
+        let ref_entries = if options.annotate_refs {
+            self.snapshot_refs.entries(&page_key)
+        } else {
+            Vec::new()
+        };
+        let render_engine = &self.render_engine;
+        let external_css = &self.external_stylesheets;
+        self.page.with_doc(|doc| {
+            let layout = render_engine.layout(doc, external_css, media);
+            let annotations: Vec<thalora_render::RefAnnotation> = ref_entries
+                .into_iter()
+                .filter_map(|(label, node)| {
+                    layout
+                        .rect_of(node)
+                        .map(|rect| thalora_render::RefAnnotation { label, rect })
+                })
+                .collect();
+            crate::engine::renderer::paint::render_png(
+                &layout,
+                render_engine.images(),
+                &annotations,
+                options,
+            )
+        })
     }
 
     pub fn create_standard_browser_headers(&self, url: &str) -> HeaderMap {
