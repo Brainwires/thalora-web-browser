@@ -123,6 +123,15 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
     },
+    /// Run Chrome DevTools Protocol (CDP) WebSocket server for Playwright/Puppeteer
+    Cdp {
+        /// Port to listen on
+        #[arg(long, default_value_t = 9222u16)]
+        port: u16,
+        /// Host to bind to (defaults to loopback 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
 }
 
 #[tokio::main]
@@ -179,6 +188,9 @@ async fn main() -> Result<()> {
         Some(Commands::DisplayServer { port, host }) => {
             // Run as display server
             run_display_server(host, port).await
+        }
+        Some(Commands::Cdp { port, host }) => {
+            protocols::cdp_bridge::run_cdp_server(host, port).await
         }
         Some(Commands::Server {
             mcp_mode,

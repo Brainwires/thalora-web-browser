@@ -1,5 +1,7 @@
 // Protocol implementations
 pub mod browser_tools;
+#[cfg(feature = "core")]
+pub mod cdp_bridge;
 pub mod credential_tools;
 pub mod display_server;
 pub mod mcp;

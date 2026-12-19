@@ -80,6 +80,7 @@ where
 pub struct BrowserTools {
     pub(super) sessions: Rc<Mutex<SessionMap>>,
     pub(super) persistent_session_path: Option<PathBuf>,
+    pub(super) hitl: thalora_gpui::HitlCoordinator,
 }
 
 impl BrowserTools {
@@ -87,6 +88,7 @@ impl BrowserTools {
         Self {
             sessions: Rc::new(Mutex::new(HashMap::new())),
             persistent_session_path: None,
+            hitl: thalora_gpui::HitlCoordinator::new(),
         }
     }
 

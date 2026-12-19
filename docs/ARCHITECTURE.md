@@ -18,77 +18,48 @@ when a phase lands or a decision changes.
 
 ## Today
 
-Thalora runs a live, engine-neutral arena DOM (`crates/thalora-dom`) paired with
-V8 page JavaScript via the Brainwires deno fork (`deno_web_page` / `deno_core`
-0.413 / `rusty_v8` `156.0.0+denext.6`):
+Thalora runs a live, engine-neutral arena DOM (`crates/thalora-dom`) with Shadow DOM,
+`ElementState` pseudo-classes, and `DirtyFlags`, paired with V8 page JavaScript via the
+Brainwires deno fork (`deno_web_page` / `deno_core` 0.413 / `rusty_v8` `156.0.0+denext.6`,
+**16/16 corpus pages passing**):
 
 ```
-MCP tool (stdio or authenticated Streamable HTTP/SSE)
+MCP tool (stdio / authenticated HTTP+SSE) or CDP WebSocket (thalora cdp)
   └─▶ BrowserThread (per session, spawned from V8 root thread)
         └─▶ HeadlessWebBrowser
-              ├─ reqwest fetch, cookies, SSRF guard, CSP/HSTS/SRI/mixed-content
-              ├─ PageDom ─▶ deno_web_page::PageRuntime (V8) + thalora_dom::Document
-              └─ NodeId-backed RefTable + incremental snapshot diffs (diff: true)
-snapshot / page text / a11y ─▶ read live thalora_dom::Document directly
-layout / screenshot / readability ─▶ legacy scraper path (Phase 1 replacement)
+              ├─ reqwest + thalora-net (partitioned disk cache, profiles, downloads, intercept/log)
+              ├─ thalora-sandbox (Seatbelt / Linux Landlock+NO_NEW_PRIVS, framed IPC, crash-isolated workers)
+              ├─ PageDom ─▶ deno_web_page::PageRuntime (V8) + thalora_dom::Document + FrameTree (iframes)
+              ├─ thalora-render ─▶ CSS Cascade 5 → Taffy + cosmic-text → DisplayList → hit-test / tiny-skia raster + SoM
+              ├─ thalora-gpui ─▶ DisplayList→GPUI scene bridge, multi-tab chrome, A11y tree, invisible agent overlays & HITL
+              └─ NodeId-backed RefTable + incremental diffs (diff: true) + layout boxes (include_boxes: true)
 ```
 
-- **Live DOM + V8 scripts:** Classic scripts (inline, external, `defer`, `async`),
-  promises (`evaluate_json_async`), timers, `fetch`, `WebSocket`, CORS, opaque
-  network errors, trusted clicks, watchdog timeouts (10 s) and per-page heap
-  limits (512 MiB) are live. Static mode (`THALORA_JS=0`) remains available.
-- **Agent snapshots:** `browser_snapshot` issues generation-checked `NodeId`-backed
-  refs (surviving sibling insertion and catching detachment) and supports
-  incremental diffs (`diff: true`).
-- **HTTP MCP transport:** Loopback-by-default (`127.0.0.1:8080`), DNS-rebinding
-  `Host` check, cross-origin `Origin` rejection, constant-time bearer auth
-  (`THALORA_MCP_TOKEN`), SSE (`GET /mcp`, `Accept: text/event-stream`), and
-  session teardown (`DELETE /mcp`).
+- **Live DOM + V8 scripts (16/16 corpus):** Classic scripts, ES modules (`<script type="module">`
+  with top-level `await`), `MutationObserver`, `customElements`, `document.write`/`currentScript`,
+  bidirectional Rust↔JS `document.cookie`, same-document `#hash` (`hashchange`), timers, `fetch`,
+  `WebSocket`, CORS, watchdog timeouts (10 s) and per-page heap limits (512 MiB).
+- **Zero `scraper` / `kuchikiki`:** All rendering, readability, scraping, and web-search extraction
+  run directly on `thalora-dom` and `thalora-render`.
+- **Agent snapshots & screenshots:** `browser_snapshot` issues generation-checked `NodeId` refs
+  (including Shadow DOM + `<slot>` and iframe-scoped `f1:eN` refs), supports incremental `diff: true`
+  and `include_boxes: true`; `browser_screenshot` renders real decoded images and Set-of-Mark
+  `annotate_refs: true` badges without mutating the DOM.
+- **Hardened MCP & CDP transports:** Both HTTP MCP (`127.0.0.1:8080`) and CDP WebSocket
+  (`thalora cdp --port 9222`) default to loopback with DNS-rebinding `Host` checks and cross-origin
+  `Origin` rejection (`403`); HTTP MCP also supports constant-time bearer auth, SSE, and `DELETE /mcp`.
 
-Remaining architectural gaps:
-
-- **Hand-rolled CSS & placeholder paint.** `src/engine/renderer/` still re-parses
-  HTML via `scraper`, uses a hand-rolled CSS cascade (`lightningcss` + string
-  hacks), Taffy 0.5, and a `tiny-skia` placeholder painter (no real `<img>`/`<svg>`
-  paint, no hit-testing, no incremental relayout). Moving to Stylo + Taffy/Parley
-  + Display List is Phase 1.
-- **V8 web-platform gaps.** ES modules (`<script type="module">`), Rust↔V8 cookie
-  and URL sync, dynamic `<script>` insertion hook, V8 startup snapshots, Shadow
-  DOM, `<iframe>`s, and WebIDL-generated bindings.
-- **Single-process execution with V8 sandbox off.** Multi-process OS sandboxing
-  (Seatbelt / Landlock+seccomp / AppContainer) is Phase 2 — required before
-  exposing the human desktop shell to untrusted sites.
-- **No desktop UI yet.** Avalonia was removed; the GPUI desktop shell + live
-  Human↔AI co-browsing is Phase 3 ([GPUI_PLAN.md](GPUI_PLAN.md)).
-
-## Target
-
-```
- Host Process (Trusted: GPUI Chrome, Vault, Profile DB, MCP/CDP, thalora-net)
-   ▲   ▲
-   │   └── IPC: Nav / Trusted Input / Queries ↔ Display Lists / Snapshots / Events
-   ▼
- Sandboxed Page Process (Per Site-Instance: Seatbelt / Landlock / AppContainer)
-   ┌───────────────────────────────────────────────────────────────────────┐
-   │  V8 isolate (deno_web_page) ◀─WebIDL─▶ thalora-dom (live, Shadow,    │
-   │        │ HTML event loop               mutation journal, dirty bits)  │
-   │        ▼                                          │                   │
-   │  Stylo (cascade) → Taffy+Parley (layout) → DisplayList + Hit-Testing │
-   └───────────────────────────────────────────────────────────────────────┘
-```
-
-Workspace crates (existing + planned):
+Workspace crates:
 
 | Crate | Status | Purpose |
 |---|---|---|
-| `crates/thalora-dom` | **Live** | Engine-neutral arena DOM: html5ever parse/serialize, `selectors` matching, mutation records, `NodeId` refs (adding Shadow DOM + dirty bits) |
-| `crates/thalora-webrtc` | **In progress** | Native `rtci` WebRTC integration with SSRF `NetGate` |
-| `crates/thalora-render` | Planned (P1) | Stylo + Taffy + Parley + retained Display List + hit-testing + headless raster/SoM |
-| `crates/thalora-net` | Planned (P2) | Disk HTTP cache, encrypted profile store, cookies, downloads, real TLS/H2 fingerprint control |
-| `crates/thalora-sandbox` | Planned (P2) | Multi-process page worker + OS confinement (Seatbelt / Landlock+seccomp / AppContainer) |
-| `crates/thalora-gpui` | Planned (P3) | GPUI desktop shell, WebViewport `Element`, AccessKit a11y, live Human↔AI co-browsing + HITL |
-| `crates/thalora-cdp` | Planned (P4) | Real CDP WebSocket endpoint (Playwright, Puppeteer, DevTools) |
-| `crates/thalora-webidl` | Planned (P4) | Vendored WebIDL + Chrome overlay codegen for zero-drift JS fingerprint |
+| `crates/thalora-dom` | **Live** | Engine-neutral arena DOM: html5ever, `selectors`, Shadow DOM + `<slot>`, `ElementState`, `DirtyFlags`, `DomRange`, mutation records |
+| `crates/thalora-render` | **Live** | CSS Cascade 5, Taffy + `cosmic-text` layout, retained `DisplayList` IR, compositor hit-testing, `tiny-skia` rasterizer + SoM overlays |
+| `crates/thalora-net` | **Live** | Partitioned disk HTTP cache (`ETag`/304), encrypted/ephemeral profiles, safe `DownloadManager`, `NetworkInterceptor` & `NetworkLog` |
+| `crates/thalora-sandbox` | **Live** | Cross-platform OS confinement (macOS Seatbelt / Linux `PR_SET_NO_NEW_PRIVS` + Landlock), framed IPC, crash-isolated worker supervisor |
+| `crates/thalora-gpui` | **Live** | GPUI scene bridge, multi-tab browser chrome/omnibox/find-in-page, Shadow-aware A11y tree, invisible agent overlays, HITL coordinator & prompt-injection guard |
+| `crates/thalora-cdp` | **Live** | Real CDP HTTP discovery (`/json/version`, `/json/list`) + WebSocket JSON-RPC server across 9 domains |
+| `crates/thalora-webrtc` | **Live (opt-in)** | Native `rtci` WebRTC integration with SSRF `NetGate` (`--features webrtc`) |
 
 ## Phases
 
