@@ -33,4 +33,6 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s CMD curl -sf http://localhost:8080/health || exit 1
 
 ENV THALORA_SILENT=1
+# Set THALORA_MCP_TOKEN (min 16 chars) when running the container, or set
+# THALORA_ALLOW_INSECURE_HTTP=1 only on a trusted private container network.
 ENTRYPOINT ["thalora", "server", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"]

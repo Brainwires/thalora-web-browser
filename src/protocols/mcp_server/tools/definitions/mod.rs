@@ -1,5 +1,6 @@
 // Tool definition modules - each containing schema definitions for different tool categories
 mod accessibility;
+mod ax;
 mod brainclaw;
 mod browser;
 mod cdp;
@@ -9,6 +10,7 @@ mod vault;
 
 // Re-export all tool definition functions
 pub(crate) use accessibility::get_accessibility_tool_definitions;
+pub(crate) use ax::get_ax_tool_definitions;
 pub(crate) use brainclaw::get_brainclaw_alias_tool_definitions;
 pub(crate) use browser::get_browser_automation_tool_definitions;
 pub(crate) use cdp::get_cdp_tool_definitions;

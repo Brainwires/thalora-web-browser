@@ -1,0 +1,21 @@
+[package]
+name = "thalora-cdp"
+version = "0.1.0"
+edition = "2024"
+description = "Chrome DevTools Protocol (CDP) HTTP discovery and WebSocket JSON-RPC server for Thalora"
+authors = ["Brainwires Team"]
+license = "MIT"
+repository = "https://github.com/brainwires/thalora"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.20"
+tracing = "0.1"
+tungstenite = "0.20"
+uuid = { version = "1.0", features = ["v4"] }

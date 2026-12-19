@@ -4,8 +4,8 @@
 #![allow(clippy::await_holding_lock)]
 
 use futures::FutureExt;
-use scraper::{Html, Selector};
 use serde_json::Value;
+use thalora_dom::Document;
 
 use crate::protocols::mcp::McpResponse;
 use crate::protocols::mcp_server::core::McpServer;
@@ -205,19 +205,18 @@ impl McpServer {
 
         // 1. Extract basic content (links, images, metadata)
         if extract_basic {
-            let document = Html::parse_document(&html_content);
+            let document = Document::parse_html(&html_content);
 
             // Extract links
             let mut links = Vec::new();
-            if let Ok(link_selector) = Selector::parse("a[href]") {
-                for element in document.select(&link_selector) {
-                    if let Some(href) = element.value().attr("href") {
-                        let text = element
-                            .text()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .trim()
-                            .to_string();
+            if let Ok(elements) = document.query_selector_all(document.document(), "a[href]") {
+                for element in elements {
+                    if let Some(href) = document.as_element(element).and_then(|el| el.attr("href"))
+                    {
+                        let text = document
+                            .descendant_texts(element)
+                            .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+                            .unwrap_or_default();
                         links.push(serde_json::json!({
                             "href": href,
                             "text": text
@@ -228,10 +227,12 @@ impl McpServer {
 
             // Extract images
             let mut images = Vec::new();
-            if let Ok(img_selector) = Selector::parse("img[src]") {
-                for element in document.select(&img_selector) {
-                    if let Some(src) = element.value().attr("src") {
-                        let alt = element.value().attr("alt").unwrap_or("");
+            if let Ok(elements) = document.query_selector_all(document.document(), "img[src]") {
+                for element in elements {
+                    if let Some(el) = document.as_element(element)
+                        && let Some(src) = el.attr("src")
+                    {
+                        let alt = el.attr("alt").unwrap_or("");
                         images.push(serde_json::json!({
                             "src": src,
                             "alt": alt
@@ -252,7 +253,7 @@ impl McpServer {
 
         // 2. Extract content by custom selectors
         if let Some(selectors) = extract_by_selectors {
-            let document = Html::parse_document(&html_content);
+            let document = Document::parse_html(&html_content);
             let mut selector_results = serde_json::Map::new();
 
             for (name, selector_str) in selectors {
@@ -265,15 +266,15 @@ impl McpServer {
                             .insert(name, Value::String(format!("Selector rejected: {}", e)));
                         continue;
                     }
-                    if let Ok(selector) = Selector::parse(selector_str) {
+                    if let Ok(elements) =
+                        document.query_selector_all(document.document(), selector_str)
+                    {
                         let mut matches = Vec::new();
-                        for element in document.select(&selector) {
-                            let text = element
-                                .text()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .trim()
-                                .to_string();
+                        for element in elements {
+                            let text = document
+                                .descendant_texts(element)
+                                .map(|texts| texts.collect::<Vec<_>>().join(" ").trim().to_string())
+                                .unwrap_or_default();
                             matches.push(Value::String(text));
                         }
                         selector_results.insert(name, Value::Array(matches));
@@ -369,7 +370,7 @@ impl McpServer {
             };
 
             let mut extractor = crate::features::readability::ReadabilityExtractor::new();
-            let document = scraper::Html::parse_document(&html_content);
+            let document = Document::parse_html(&html_content);
 
             let options = crate::features::readability::ExtractionOptions {
                 base_url: url.unwrap_or("").to_string(),
@@ -803,8 +804,11 @@ impl McpServer {
 
         // If it looks like it might have some HTML, try to parse it
         if content_trimmed.contains("</") || content_trimmed.contains("/>") {
-            let document = Html::parse_document(content);
-            let text = document.root_element().text().collect::<Vec<_>>().join("");
+            let document = Document::parse_html(content);
+            let text = document
+                .document_element()
+                .and_then(|root| document.text_content(root).ok().flatten())
+                .unwrap_or_default();
             let cleaned = text.trim().to_string();
 
             // If parsing resulted in meaningful content, use it

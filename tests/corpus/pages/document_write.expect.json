@@ -1,1 +1,4 @@
-{"text": ["Written by document.write", "Static footer text"], "min_refs": 0}
+{
+  "text": ["Written by document.write", "Static footer text"],
+  "min_refs": 0
+}

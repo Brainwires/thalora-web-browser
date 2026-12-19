@@ -1,1 +1,4 @@
-{"text": ["Ada Lovelace", "First programmer", "Follow Grace Hopper", "Katherine Johnson"], "min_refs": 3}
+{
+  "text": ["Ada Lovelace", "First programmer", "Follow Grace Hopper", "Katherine Johnson"],
+  "min_refs": 3
+}

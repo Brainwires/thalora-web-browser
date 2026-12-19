@@ -88,6 +88,21 @@ impl McpServer {
                 self.browser_tools.handle_console_messages(arguments).await
             }
 
+            // AX (AI Experience) tools: network, downloads, tabs, dialogs, upload, emulation, HITL
+            "browser_network_requests" => {
+                self.browser_tools.handle_network_requests(arguments).await
+            }
+            "browser_get_response_body" => {
+                self.browser_tools.handle_get_response_body(arguments).await
+            }
+            "browser_block_urls" => self.browser_tools.handle_block_urls(arguments).await,
+            "browser_downloads" => self.browser_tools.handle_downloads(arguments).await,
+            "browser_tabs" => self.browser_tools.handle_tabs(arguments).await,
+            "browser_handle_dialog" => self.browser_tools.handle_dialog(arguments).await,
+            "browser_upload_file" => self.browser_tools.handle_upload_file(arguments).await,
+            "browser_emulate" => self.browser_tools.handle_emulate(arguments).await,
+            "browser_request_human" => self.browser_tools.handle_request_human(arguments).await,
+
             // ── BrainClaw agent-friendly aliases ────────────────────────────────
             // One-shot read: navigate + extract markdown in a single call
             "browser_read_url" => self.handle_browser_read_url(arguments).await,

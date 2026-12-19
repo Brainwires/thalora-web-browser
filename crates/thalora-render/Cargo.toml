@@ -1,0 +1,16 @@
+[package]
+name = "thalora-render"
+version = "0.1.0"
+edition = "2024"
+description = "CSS Cascade 5, Taffy/cosmic-text layout, retained DisplayList IR, compositor hit-testing, and headless rasterizer directly over live thalora-dom"
+license = "MIT"
+
+[dependencies]
+thalora-dom = { path = "../thalora-dom" }
+taffy = "0.5"
+cosmic-text = "0.14"
+tiny-skia = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+serde = { version = "1.0", features = ["derive"] }
+parking_lot = "0.12"
+anyhow = "1.0"

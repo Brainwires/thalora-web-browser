@@ -158,6 +158,21 @@ impl PageDom {
         *self = Self::default();
     }
 
+    /// Borrow the live document mutably (works in both JS and static modes;
+    /// used by the renderer for element state / dirty bit updates).
+    pub fn with_doc_mut<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        #[cfg(feature = "core")]
+        if let Some(js) = &mut self.js {
+            return js.with_document_mut(f);
+        }
+        f(&mut self.doc)
+    }
+
+    /// Update the tracked page URL in place (for same-document fragment jumps).
+    pub fn set_url_in_place(&mut self, url: String) {
+        self.url = Some(url);
+    }
+
     /// The page URL, if a page was loaded.
     pub fn url(&self) -> Option<&str> {
         self.url.as_deref()

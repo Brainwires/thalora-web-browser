@@ -16,7 +16,7 @@ use selectors::matching::{ElementSelectorFlags, matches_selector_list};
 use selectors::parser::{ParseRelative, SelectorList, SelectorParseErrorKind};
 use selectors::{OpaqueElement, parser};
 
-use crate::node::{ElementData, NodeData};
+use crate::node::{ElementData, ElementState, NodeData};
 use crate::{Document, DomError, DomResult, NodeId, QuirksMode as DocQuirks};
 
 /// The `selectors` implementation types for this DOM.
@@ -67,34 +67,32 @@ impl PrecomputedHash for CssLocalName {
     }
 }
 
-/// Supported non-tree-structural pseudo-classes.
-///
-/// Interaction state (hover, focus, ...) does not exist yet, so those parse
-/// but never match. Form-state pseudo-classes use content attributes
-/// (`checked`, `disabled`, `required`) as an approximation of the live
-/// state.
+/// Supported non-tree-structural pseudo-classes, backed by live
+/// [`ElementState`] flags with content-attribute fallbacks for static forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonTSPseudoClass {
     /// `:any-link`
     AnyLink,
     /// `:link`
     Link,
-    /// `:visited` (never matches)
+    /// `:visited`
     Visited,
-    /// `:hover` (never matches yet)
+    /// `:hover`
     Hover,
-    /// `:active` (never matches yet)
+    /// `:active`
     Active,
-    /// `:focus` (never matches yet)
+    /// `:focus`
     Focus,
-    /// `:focus-visible` (never matches yet)
+    /// `:focus-visible`
     FocusVisible,
-    /// `:focus-within` (never matches yet)
+    /// `:focus-within`
     FocusWithin,
-    /// `:target` (never matches yet)
+    /// `:target`
     Target,
     /// `:checked`
     Checked,
+    /// `:indeterminate`
+    Indeterminate,
     /// `:disabled`
     Disabled,
     /// `:enabled`
@@ -103,6 +101,16 @@ pub enum NonTSPseudoClass {
     Required,
     /// `:optional`
     Optional,
+    /// `:valid`
+    Valid,
+    /// `:invalid`
+    Invalid,
+    /// `:placeholder-shown`
+    PlaceholderShown,
+    /// `:read-only`
+    ReadOnly,
+    /// `:read-write`
+    ReadWrite,
 }
 
 impl NonTSPseudoClass {
@@ -118,14 +126,20 @@ impl NonTSPseudoClass {
             NonTSPseudoClass::FocusWithin => "focus-within",
             NonTSPseudoClass::Target => "target",
             NonTSPseudoClass::Checked => "checked",
+            NonTSPseudoClass::Indeterminate => "indeterminate",
             NonTSPseudoClass::Disabled => "disabled",
             NonTSPseudoClass::Enabled => "enabled",
             NonTSPseudoClass::Required => "required",
             NonTSPseudoClass::Optional => "optional",
+            NonTSPseudoClass::Valid => "valid",
+            NonTSPseudoClass::Invalid => "invalid",
+            NonTSPseudoClass::PlaceholderShown => "placeholder-shown",
+            NonTSPseudoClass::ReadOnly => "read-only",
+            NonTSPseudoClass::ReadWrite => "read-write",
         }
     }
 
-    const ALL: [NonTSPseudoClass; 14] = [
+    const ALL: [NonTSPseudoClass; 20] = [
         NonTSPseudoClass::AnyLink,
         NonTSPseudoClass::Link,
         NonTSPseudoClass::Visited,
@@ -136,10 +150,16 @@ impl NonTSPseudoClass {
         NonTSPseudoClass::FocusWithin,
         NonTSPseudoClass::Target,
         NonTSPseudoClass::Checked,
+        NonTSPseudoClass::Indeterminate,
         NonTSPseudoClass::Disabled,
         NonTSPseudoClass::Enabled,
         NonTSPseudoClass::Required,
         NonTSPseudoClass::Optional,
+        NonTSPseudoClass::Valid,
+        NonTSPseudoClass::Invalid,
+        NonTSPseudoClass::PlaceholderShown,
+        NonTSPseudoClass::ReadOnly,
+        NonTSPseudoClass::ReadWrite,
     ];
 }
 
@@ -385,10 +405,21 @@ impl selectors::Element for ElementRef<'_> {
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.doc
+            .node(self.index)
+            .parent
+            .is_some_and(|p| self.doc.node(p).shadow_mode.is_some())
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
+        let mut cur = self.doc.node(self.index).parent;
+        while let Some(i) = cur {
+            let n = self.doc.node(i);
+            if n.shadow_mode.is_some() {
+                return n.host.and_then(|h| Self::from_index(self.doc, h));
+            }
+            cur = n.parent;
+        }
         None
     }
 
@@ -453,31 +484,67 @@ impl selectors::Element for ElementRef<'_> {
         _context: &mut MatchingContext<'_, DomSelectorImpl>,
     ) -> bool {
         let e = self.data();
+        let state = self.doc.node(self.index).state;
         match pc {
-            NonTSPseudoClass::AnyLink | NonTSPseudoClass::Link => self.is_link(),
-            NonTSPseudoClass::Visited
-            | NonTSPseudoClass::Hover
-            | NonTSPseudoClass::Active
-            | NonTSPseudoClass::Focus
-            | NonTSPseudoClass::FocusVisible
-            | NonTSPseudoClass::FocusWithin
-            | NonTSPseudoClass::Target => false,
+            NonTSPseudoClass::AnyLink => self.is_link(),
+            NonTSPseudoClass::Link => self.is_link() && !state.contains(ElementState::VISITED),
+            NonTSPseudoClass::Visited => self.is_link() && state.contains(ElementState::VISITED),
+            NonTSPseudoClass::Hover => state.contains(ElementState::HOVER),
+            NonTSPseudoClass::Active => state.contains(ElementState::ACTIVE),
+            NonTSPseudoClass::Focus => state.contains(ElementState::FOCUS),
+            NonTSPseudoClass::FocusVisible => state.contains(ElementState::FOCUS_VISIBLE),
+            NonTSPseudoClass::FocusWithin => state.contains(ElementState::FOCUS_WITHIN),
+            NonTSPseudoClass::Target => state.contains(ElementState::TARGET),
             NonTSPseudoClass::Checked => {
-                (e.is_html_named("input")
-                    && e.attr("type").is_some_and(|t| {
-                        t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")
-                    })
-                    && e.attr("checked").is_some())
-                    || (e.is_html_named("option") && e.attr("selected").is_some())
+                if state.contains(ElementState::CHECKED_OVERRIDDEN) {
+                    state.contains(ElementState::CHECKED)
+                } else {
+                    (e.is_html_named("input")
+                        && e.attr("type").is_some_and(|t| {
+                            t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")
+                        })
+                        && e.attr("checked").is_some())
+                        || (e.is_html_named("option") && e.attr("selected").is_some())
+                }
             }
-            NonTSPseudoClass::Disabled => self.is_form_control() && e.attr("disabled").is_some(),
-            NonTSPseudoClass::Enabled => self.is_form_control() && e.attr("disabled").is_none(),
+            NonTSPseudoClass::Indeterminate => state.contains(ElementState::INDETERMINATE),
+            NonTSPseudoClass::Disabled => {
+                self.is_form_control()
+                    && (state.contains(ElementState::DISABLED) || e.attr("disabled").is_some())
+            }
+            NonTSPseudoClass::Enabled => {
+                self.is_form_control()
+                    && !state.contains(ElementState::DISABLED)
+                    && e.attr("disabled").is_none()
+            }
             NonTSPseudoClass::Required | NonTSPseudoClass::Optional => {
                 let input_like = e.is_html_named("input")
                     || e.is_html_named("select")
                     || e.is_html_named("textarea");
                 let required = e.attr("required").is_some();
                 input_like && (required == matches!(pc, NonTSPseudoClass::Required))
+            }
+            NonTSPseudoClass::Valid => state.contains(ElementState::VALID),
+            NonTSPseudoClass::Invalid => state.contains(ElementState::INVALID),
+            NonTSPseudoClass::PlaceholderShown => {
+                state.contains(ElementState::PLACEHOLDER_SHOWN)
+                    || (e.is_html_named("input")
+                        && e.attr("placeholder").is_some()
+                        && e.attr("value").is_none_or(str::is_empty))
+            }
+            NonTSPseudoClass::ReadOnly => {
+                !(self.is_form_control()
+                    && e.attr("readonly").is_none()
+                    && e.attr("disabled").is_none()
+                    && !state.contains(ElementState::DISABLED))
+                    && e.attr("contenteditable").is_none_or(|v| v == "false")
+            }
+            NonTSPseudoClass::ReadWrite => {
+                (e.is_html_named("input") || e.is_html_named("textarea"))
+                    && e.attr("readonly").is_none()
+                    && e.attr("disabled").is_none()
+                    && !state.contains(ElementState::DISABLED)
+                    || e.attr("contenteditable").is_some_and(|v| v != "false")
             }
         }
     }

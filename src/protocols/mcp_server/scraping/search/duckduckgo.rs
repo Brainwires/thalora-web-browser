@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use scraper::{Html, Selector};
+use thalora_dom::Document;
 
 use crate::protocols::mcp_server::scraping::types::{
     ImageSearchResult, ImageSearchResults, SearchResult, SearchResults,
@@ -40,20 +40,25 @@ pub async fn search(query: &str, num_results: usize) -> Result<SearchResults> {
 }
 
 pub fn parse_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // DuckDuckGo HTML result selectors
-    if let Ok(selector) = Selector::parse(".result__body") {
-        for element in document.select(&selector) {
+    if let Ok(elements) = document.query_selector_all(document.document(), ".result__body") {
+        for element in elements {
             if results.len() >= num_results {
                 break;
             }
 
-            let title = extract_generic_title(&element, &[".result__title a", "h2 a", "h3 a"]);
-            let url = extract_generic_url(&element, &[".result__title a", "h2 a", "h3 a"]);
-            let snippet =
-                extract_generic_snippet(&element, &[".result__snippet", ".result__body .snippet"]);
+            let title =
+                extract_generic_title(&document, element, &[".result__title a", "h2 a", "h3 a"]);
+            let url =
+                extract_generic_url(&document, element, &[".result__title a", "h2 a", "h3 a"]);
+            let snippet = extract_generic_snippet(
+                &document,
+                element,
+                &[".result__snippet", ".result__body .snippet"],
+            );
 
             if !title.is_empty() && !url.is_empty() {
                 results.push(SearchResult {
@@ -110,7 +115,7 @@ pub fn parse_image_results(
     query: &str,
     num_results: usize,
 ) -> Result<ImageSearchResults> {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // DuckDuckGo images are loaded dynamically, but we can try to parse any image links
@@ -124,33 +129,33 @@ pub fn parse_image_results(
     ];
 
     for selector_str in &selectors {
-        if let Ok(selector) = Selector::parse(selector_str) {
-            for element in document.select(&selector) {
+        if let Ok(elements) = document.query_selector_all(document.document(), selector_str) {
+            for element in elements {
                 if results.len() >= num_results {
                     break;
                 }
 
-                let image_url = element
-                    .value()
-                    .attr("src")
-                    .or_else(|| element.value().attr("data-src"))
-                    .unwrap_or("");
+                let Some(el) = document.as_element(element) else {
+                    continue;
+                };
 
-                let title = element
-                    .value()
+                let image_url = el.attr("src").or_else(|| el.attr("data-src")).unwrap_or("");
+
+                let title = el
                     .attr("alt")
-                    .or_else(|| element.value().attr("title"))
+                    .or_else(|| el.attr("title"))
                     .unwrap_or("")
                     .to_string();
 
-                let source_url = element
-                    .value()
+                let source_url = el
                     .attr("href")
                     .or_else(|| {
                         // Try to get parent link
-                        element
-                            .parent()
-                            .and_then(|p| p.value().as_element())
+                        document
+                            .parent(element)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| document.as_element(p))
                             .and_then(|e| e.attr("href"))
                     })
                     .unwrap_or("")
@@ -180,18 +185,18 @@ pub fn parse_image_results(
 
     // If we didn't find any images in structured elements, try to find any img tags
     if results.is_empty()
-        && let Ok(selector) = Selector::parse("img")
+        && let Ok(elements) = document.query_selector_all(document.document(), "img")
     {
-        for element in document.select(&selector) {
+        for element in elements {
             if results.len() >= num_results {
                 break;
             }
 
-            let image_url = element
-                .value()
-                .attr("src")
-                .or_else(|| element.value().attr("data-src"))
-                .unwrap_or("");
+            let Some(el) = document.as_element(element) else {
+                continue;
+            };
+
+            let image_url = el.attr("src").or_else(|| el.attr("data-src")).unwrap_or("");
 
             // Skip small images and tracking pixels
             if image_url.is_empty()
@@ -203,10 +208,9 @@ pub fn parse_image_results(
                 continue;
             }
 
-            let title = element
-                .value()
+            let title = el
                 .attr("alt")
-                .or_else(|| element.value().attr("title"))
+                .or_else(|| el.attr("title"))
                 .unwrap_or("")
                 .to_string();
 

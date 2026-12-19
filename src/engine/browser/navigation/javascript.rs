@@ -63,8 +63,68 @@ impl super::super::HeadlessWebBrowser {
         };
         let url = url.as_str();
 
+        // Check URL interception rules (block or deterministic mock)
+        let started = std::time::Instant::now();
+        match self
+            .network_interceptor
+            .decide(url, thalora_net::ResourceKind::Document)
+        {
+            thalora_net::InterceptDecision::Block(reason) => {
+                self.network_log.record(thalora_net::NetworkEntry {
+                    id: 0,
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    resource_kind: thalora_net::ResourceKind::Document,
+                    status: None,
+                    request_headers: Vec::new(),
+                    response_headers: Vec::new(),
+                    mime_type: None,
+                    duration_ms: 0,
+                    blocked: true,
+                    body: None,
+                });
+                return Err(anyhow!("Request blocked by rule: {reason}"));
+            }
+            thalora_net::InterceptDecision::Mock(mock) => {
+                let body_str = String::from_utf8_lossy(&mock.body).into_owned();
+                let mime = mock
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                self.network_log.record(thalora_net::NetworkEntry {
+                    id: 0,
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    resource_kind: thalora_net::ResourceKind::Document,
+                    status: Some(mock.status),
+                    request_headers: Vec::new(),
+                    response_headers: mock.headers.clone(),
+                    mime_type: mime,
+                    duration_ms: 0,
+                    blocked: false,
+                    body: Some(mock.body),
+                });
+                let scripts_ran = self.load_page(url, &body_str, wait_for_js).await;
+                let title = self.page_title().unwrap_or_else(|| url.to_string());
+                if matches!(history, HistoryMode::Push) {
+                    self.add_to_history(url.to_string(), title);
+                }
+                return Ok(if scripts_ran {
+                    self.page.to_html()
+                } else {
+                    body_str
+                });
+            }
+            thalora_net::InterceptDecision::Allow => {}
+        }
+
         // Get browser-specific headers for stealth
         let headers = self.create_standard_browser_headers(url);
+        let req_headers: Vec<(String, String)> = headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.to_string(), vs.to_string())))
+            .collect();
 
         // Fetch the page content with proper browser headers
         let response = self
@@ -150,8 +210,55 @@ impl super::super::HeadlessWebBrowser {
         // redirects): `location`, relative URLs and the page's origin
         let final_url = response.url().to_string();
         let url = final_url.as_str();
+        let status_code = response.status().as_u16();
+        let resp_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.to_string(), vs.to_string())))
+            .collect();
+        let mime_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_disposition = response
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
-        let content = response.text().await?;
+        let raw_bytes = response.bytes().await?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        self.network_log.record(thalora_net::NetworkEntry {
+            id: 0,
+            method: "GET".to_string(),
+            url: final_url.clone(),
+            resource_kind: thalora_net::ResourceKind::Document,
+            status: Some(status_code),
+            request_headers: req_headers,
+            response_headers: resp_headers,
+            mime_type,
+            duration_ms,
+            blocked: false,
+            body: Some(raw_bytes.to_vec()),
+        });
+
+        // Handle Content-Disposition: attachment via safe DownloadManager
+        if let Some(cd) = content_disposition.as_deref()
+            && cd.to_ascii_lowercase().contains("attachment")
+            && let Some(dm) = self.download_manager.as_mut()
+        {
+            let record = dm.save_bytes(&final_url, None, Some(cd), &raw_bytes)?;
+            return Ok(format!(
+                "Downloaded '{}' ({} bytes) to {}",
+                record.filename,
+                record.bytes,
+                record.path.display()
+            ));
+        }
+
+        let content = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         // Replace the current page with the parsed response and run its
         // scripts

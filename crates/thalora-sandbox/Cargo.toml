@@ -1,0 +1,18 @@
+[package]
+name = "thalora-sandbox"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform OS sandboxing, framed IPC, and crash-isolated worker supervision for Thalora page processes"
+authors = ["Brainwires Team"]
+license = "MIT"
+repository = "https://github.com/brainwires/thalora"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+
+[dev-dependencies]
+tempfile = "3.24.0"

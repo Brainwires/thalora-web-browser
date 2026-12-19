@@ -1,19 +1,22 @@
-pub mod css;
-pub mod layout;
-pub mod layout_bridge;
-pub mod page_layout;
-pub mod paint;
-pub mod styled_tree;
-pub mod text_measure;
+//! Thin facade over [`thalora_render`] for live `thalora_dom::Document`
+//! styling, layout, retained `DisplayList`, compositor hit-testing, and
+//! headless `tiny-skia` rasterization.
 
-// Re-export the main types
-pub use css::CssProcessor;
-pub use layout::{
-    BoxModelSides, ElementLayout, LayoutElement, LayoutEngine, LayoutResult, parse_px_value,
+pub mod layout_bridge;
+pub mod paint;
+
+pub use layout_bridge::{
+    ElementRect, compute_page_layout, compute_page_layout_with_css, css_path_for_node,
+    flatten_layout_to_rects,
 };
-pub use layout_bridge::{css_path_for_element, flatten_layout_to_rects};
-pub use page_layout::{
-    compute_page_layout, compute_page_layout_with_css, compute_styled_tree,
-    compute_styled_tree_with_css,
+pub use paint::{ScreenshotOptions, render, render_png};
+pub use thalora_render::{
+    ComputedStyle, Cursor, DecodedImage, DisplayCommand, DisplayList, HitResult, LayoutBox,
+    LayoutTree, MediaContext, RasterOptions, Rect, RefAnnotation, RenderEngine, Rgba, StyleEngine,
+    hit_test,
 };
-pub use styled_tree::{ResolvedStyles, StyledElement, StyledTreeResult};
+
+/// Compatibility aliases preserved for existing external consumers.
+pub type CssProcessor = StyleEngine;
+pub type LayoutEngine = RenderEngine;
+pub type LayoutResult = LayoutTree;

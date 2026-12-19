@@ -47,13 +47,18 @@ mod mutation;
 mod names;
 mod node;
 mod parse;
+mod range;
 pub mod select;
 mod serialize;
 
 pub use document::{Ancestors, Children, Descendants, Document};
 pub use error::{DomError, DomResult};
 pub use mutation::{MutationKind, MutationRecord};
-pub use node::{Attr, ElementData, NodeData, NodeId, NodeType, QuirksMode};
+pub use node::{
+    Attr, DirtyFlags, ElementData, ElementState, NodeData, NodeId, NodeType, QuirksMode,
+    ShadowRootMode,
+};
+pub use range::DomRange;
 pub use select::Selector;
 
 /// Re-exported name types (namespaces, local names, qualified names) used

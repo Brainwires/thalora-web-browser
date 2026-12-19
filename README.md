@@ -135,8 +135,8 @@ registry by `tests/protocols/readme_tools_test.rs`.
 | `browser_navigate_to` | Navigate a session to a URL and run the page's scripts; `wait_for_js` lets its timers and requests run for up to 5 s instead of 1 s |
 | `browser_navigate_back` / `browser_navigate_forward` | Move through session history |
 | `browser_refresh_page` | Reload the current page |
-| `browser_snapshot` | Compact page outline for agents: interactive elements with refs (`[ref=e12]`), headings, landmarks and text, within a token budget |
-| `browser_screenshot` | PNG screenshot from Thalora's current layout code (approximate; images as placeholders) |
+| `browser_snapshot` | Compact page outline for agents: interactive elements with generation-checked `NodeId` refs (`[ref=e12]`, `f1:e4` for iframes), headings, landmarks and text, with `diff: true` incremental mode and `include_boxes: true` layout rects |
+| `browser_screenshot` | PNG screenshot rendered directly from live `thalora-dom` via `thalora-render` (real decoded images, CSS Cascade 5, and `annotate_refs: true` Set-of-Mark `[eN]` overlays without mutating the DOM) |
 | `browser_get_page_content` | Current URL and content of a session |
 | `browser_click_element` | Click an element by snapshot ref or CSS selector; pointer, mouse and click events are dispatched (handlers run), then the default action: submit buttons submit their form, links navigate and checkboxes/radio buttons change state |
 | `browser_type_text` | Type into an input, textarea, select or contenteditable element (`input` and `change` fire) |
@@ -151,6 +151,15 @@ registry by `tests/protocols/readme_tools_test.rs`.
 | `browser_wait_for_element` | Wait until a selector matches (same rules) |
 | `browser_prepare_form_submission` | Create a session for a form that opens a new window |
 | `browser_validate_session` | Check that a session exists and has the expected content |
+| `browser_network_requests` | Inspect captured HTTP network requests and responses (status, URL, MIME type, timing, blocked state) |
+| `browser_get_response_body` | Retrieve the captured response body (UTF-8 or base64) for a request ID from `browser_network_requests` |
+| `browser_block_urls` | Block matching URL glob patterns (ads, images, fonts, trackers) by resource type for a session |
+| `browser_downloads` | List files downloaded by the session (`Content-Disposition: attachment`) with sanitized filenames |
+| `browser_tabs` | List, open, switch, or close browser tab sessions |
+| `browser_handle_dialog` | Configure automatic handling (`accept` or `dismiss`, with optional prompt text) for JS `alert`/`confirm`/`prompt` dialogs |
+| `browser_upload_file` | Attach a validated local file (confined to `THALORA_UPLOAD_ROOT` / cwd) to an `<input type="file">` element |
+| `browser_emulate` | Emulate viewport dimensions (`width`/`height`) and `prefers-color-scheme: dark` for layout, media queries, and screenshots |
+| `browser_request_human` | Human-in-the-Loop (HITL) co-browsing coordination: request human assistance, inspect status, take over, or hand control back |
 | `get_accessibility_tree` | ARIA roles, accessible names and states for the current page (always listed in full mode) |
 
 Action tools (`browser_click_element`, `browser_type_text`, `browser_fill`,
@@ -168,8 +177,9 @@ instead of silently creating a blank session; `"default"` always exists.
 
 On a static page (`THALORA_JS=0`, or a page whose runtime failed to start)
 tools that need script return `JavaScript execution is unavailable: this page
-was loaded as static HTML`, with the reason. The name is historical. The earlier mock CDP domains were removed; a real CDP
-endpoint over live engine state is planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+was loaded as static HTML`, with the reason. For external Playwright/Puppeteer/DevTools
+clients, run `thalora cdp --host 127.0.0.1 --port 9222` (backed by `crates/thalora-cdp`,
+providing `/json/version`, `/json/list`, and WebSocket JSON-RPC across 9 CDP domains).
 
 ### Credential vault (`THALORA_ENABLE_VAULT`, requires `THALORA_MASTER_PASSWORD`)
 | Tool | Description |

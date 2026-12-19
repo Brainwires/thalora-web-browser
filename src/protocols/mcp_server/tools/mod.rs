@@ -84,6 +84,7 @@ impl McpServer {
         // Session Management Tools - Create, manage, and clean up browser sessions for persistent AI interactions
         if is_sessions_enabled() {
             tools.extend(get_session_tool_definitions());
+            tools.extend(get_ax_tool_definitions());
         }
 
         // Accessibility Tools - Always enabled for AI semantic understanding

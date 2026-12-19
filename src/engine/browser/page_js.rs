@@ -402,9 +402,71 @@ impl JsPage {
         self.runtime.with_document(f)
     }
 
+    /// Mutably borrow the page's live document (e.g. for renderer state flags).
+    pub fn with_document_mut<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        self.runtime.with_document_mut(f)
+    }
+
     /// Run a classic script (and the microtasks it queued).
     pub fn execute_script(&mut self, name: &str, source: String) -> Result<(), JsError> {
         self.guarded(|runtime| runtime.execute_script(name, source))
+    }
+
+    /// Run a classic script while setting `document.currentScript` to `node`
+    /// (enabling `document.write()` right after the script element).
+    pub fn execute_script_for_node(
+        &mut self,
+        node: Option<NodeId>,
+        name: &str,
+        source: String,
+    ) -> Result<(), JsError> {
+        self.guarded(|runtime| runtime.execute_script_for_node(node, name, source))
+    }
+
+    /// Register a host-verified ES module source under its resolved URL.
+    pub fn add_module_source(&mut self, specifier: &str, source: String) {
+        self.runtime.add_module_source(specifier, source);
+    }
+
+    /// Execute an ES module (`<script type="module">`) with top-level `await`,
+    /// bounded by `budget` and guarded per poll by the watchdog.
+    pub async fn execute_module(
+        &mut self,
+        specifier: &str,
+        source: String,
+        budget: Duration,
+    ) -> Result<(), JsError> {
+        let isolate = self.isolate.clone();
+        let timeout = self.script_timeout;
+        let mut timed_out = false;
+        let result = {
+            let call = self.runtime.execute_module(specifier, source, budget);
+            let mut call = std::pin::pin!(call);
+            std::future::poll_fn(|cx| {
+                let armed = arm(isolate.clone(), timeout);
+                let poll = call.as_mut().poll(cx);
+                timed_out |= armed.disarm();
+                poll
+            })
+            .await
+        };
+        result.map_err(|error| self.error(error, timed_out))
+    }
+
+    /// Sync the `document.cookie` header view from the host cookie jar.
+    pub fn set_cookies(&mut self, cookies: String) {
+        self.runtime.set_cookies(cookies);
+    }
+
+    /// Drain `document.cookie = ...` writes made by page scripts.
+    pub fn take_set_cookies(&mut self) -> Vec<String> {
+        self.runtime.take_set_cookies()
+    }
+
+    /// Notify the page runtime of an in-place URL change (e.g. fragment jump),
+    /// updating `location.hash` and dispatching `hashchange`.
+    pub fn set_url(&mut self, url: &str) -> Result<(), JsError> {
+        self.guarded(|runtime| runtime.set_url(url))
     }
 
     /// Evaluate a script and return its completion value as JSON. A promise

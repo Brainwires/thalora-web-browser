@@ -1,5 +1,5 @@
 use anyhow::Result;
-use scraper::{Html, Selector};
+use thalora_dom::Document;
 
 use crate::protocols::mcp_server::scraping::types::{SearchResult, SearchResults};
 use crate::protocols::mcp_server::scraping::utils::{
@@ -23,19 +23,21 @@ pub async fn search(query: &str, num_results: usize) -> Result<SearchResults> {
 }
 
 pub fn parse_results(html: &str, query: &str, num_results: usize) -> Result<SearchResults> {
-    let document = Html::parse_document(html);
+    let document = Document::parse_html(html);
     let mut results = Vec::new();
 
     // Startpage result selectors
-    if let Ok(selector) = Selector::parse(".result") {
-        for element in document.select(&selector) {
+    if let Ok(elements) = document.query_selector_all(document.document(), ".result") {
+        for element in elements {
             if results.len() >= num_results {
                 break;
             }
 
-            let title = extract_generic_title(&element, &[".result-title a", "h3 a", "h2 a"]);
-            let url = extract_generic_url(&element, &[".result-title a", "h3 a", "h2 a"]);
-            let snippet = extract_generic_snippet(&element, &[".result-desc", ".snippet"]);
+            let title =
+                extract_generic_title(&document, element, &[".result-title a", "h3 a", "h2 a"]);
+            let url = extract_generic_url(&document, element, &[".result-title a", "h3 a", "h2 a"]);
+            let snippet =
+                extract_generic_snippet(&document, element, &[".result-desc", ".snippet"]);
 
             if !title.is_empty() && !url.is_empty() {
                 results.push(SearchResult {

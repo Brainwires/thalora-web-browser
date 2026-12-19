@@ -1,5 +1,4 @@
 {
-  "known_failing": "Stale extraction after actions: the live DOM updates (checked with browser_eval) but browser_get_page_content and browser_snapshot both still read the HTML captured at page load",
   "text": ["Departed Lisbon at dawn", "2 entries shown"],
   "absent": ["Sighted the Azores", "End of log."],
   "min_refs": 1,

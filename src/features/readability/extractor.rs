@@ -5,9 +5,9 @@
 // clean, readable content from web pages.
 
 use anyhow::{Context, Result};
-use scraper::{ElementRef, Html};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
+use thalora_dom::{Document, NodeId};
 
 use super::QualityMetrics;
 use super::cleaner::HtmlCleaner;
@@ -61,6 +61,7 @@ pub enum ExtractionConfidence {
 
 /// Main readability extractor
 pub struct ReadabilityExtractor {
+    #[allow(dead_code)]
     cleaner: HtmlCleaner,
     scorer: ContentScorer,
 }
@@ -77,7 +78,7 @@ impl ReadabilityExtractor {
     /// Extract readable content from HTML document
     pub fn extract(
         &mut self,
-        document: &Html,
+        document: &Document,
         options: &ExtractionOptions,
     ) -> Result<ExtractionResult> {
         let start_time = Instant::now();
@@ -111,7 +112,7 @@ impl ReadabilityExtractor {
         };
 
         // Step 2: Validate the found content meets minimum requirements
-        if !Self::meets_quality_requirements(&best_element, &best_score, options) {
+        if !Self::meets_quality_requirements(document, best_element, &best_score, options) {
             let scoring = self.scorer.get_metrics(document);
             return Ok(ExtractionResult {
                 content: FormattedContent {
@@ -135,8 +136,8 @@ impl ReadabilityExtractor {
         }
 
         // Step 3: Extract and expand the content area
-        let content_html = Self::extract_content_area(&best_element)?;
-        let content_document = Html::parse_document(&content_html);
+        let content_html = Self::extract_content_area(document, best_element)?;
+        let content_document = Document::parse_html(&content_html);
 
         // Step 5: Format the content according to options
         let formatter = ContentFormatter::new(&options.base_url);
@@ -166,7 +167,8 @@ impl ReadabilityExtractor {
 
     /// Check if content meets minimum quality requirements
     fn meets_quality_requirements(
-        element: &ElementRef,
+        document: &Document,
+        element: NodeId,
         score: &ContentScore,
         options: &ExtractionOptions,
     ) -> bool {
@@ -186,36 +188,48 @@ impl ReadabilityExtractor {
         }
 
         // Check minimum text length (reduced from 200 to be more permissive)
-        let text_content = element.text().collect::<String>();
+        let text_content = document
+            .text_content(element)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         text_content.trim().len() >= 100
     }
 
     /// Extract the content area, potentially expanding to include surrounding content
-    fn extract_content_area(best_element: &ElementRef) -> Result<String> {
+    fn extract_content_area(document: &Document, best_element: NodeId) -> Result<String> {
         // Start with the best element
-        let mut content_html = best_element.html();
+        let mut content_html = document
+            .outer_html(best_element)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize element HTML: {}", e))?;
 
         // Try to expand to include sibling content that might be part of the article
-        if let Some(parent) = best_element.parent()
-            && let Some(parent_element) = ElementRef::wrap(parent)
-        {
-            content_html = Self::expand_content_area(&parent_element, best_element)?;
+        if let Some(parent_element) = document.parent_element(best_element).ok().flatten() {
+            content_html = Self::expand_content_area(document, parent_element, best_element)?;
         }
 
         Ok(content_html)
     }
 
     /// Expand content area to include related sibling elements
-    fn expand_content_area(parent: &ElementRef, original: &ElementRef) -> Result<String> {
+    fn expand_content_area(
+        document: &Document,
+        parent: NodeId,
+        original: NodeId,
+    ) -> Result<String> {
         let mut expanded_elements = Vec::new();
-        let original_html = original.html();
+        let original_html = document
+            .outer_html(original)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize original element HTML: {}", e))?;
 
         // Collect elements that seem to be part of the same content
-        for child in parent.children() {
-            if let Some(child_element) = ElementRef::wrap(child)
-                && Self::is_related_content(&child_element, original)
-            {
-                expanded_elements.push(child_element.html());
+        if let Ok(children) = document.element_children(parent) {
+            for child_element in children {
+                if Self::is_related_content(document, child_element, original)
+                    && let Ok(html) = document.outer_html(child_element)
+                {
+                    expanded_elements.push(html);
+                }
             }
         }
 
@@ -228,26 +242,33 @@ impl ReadabilityExtractor {
     }
 
     /// Check if an element is related content that should be included
-    fn is_related_content(element: &ElementRef, reference: &ElementRef) -> bool {
-        let tag_name = element.value().name();
-
+    fn is_related_content(document: &Document, element: NodeId, reference: NodeId) -> bool {
         // Include if it's the same element
-        if element.html() == reference.html() {
+        if element == reference {
             return true;
         }
+
+        let Some(el_data) = document.as_element(element) else {
+            return false;
+        };
+        let tag_name = &**el_data.local_name();
 
         // Include content-like elements
         if matches!(
             tag_name,
             "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "div"
         ) {
-            let text_content = element.text().collect::<String>();
+            let text_content = document
+                .text_content(element)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let text_length = text_content.trim().len();
 
             // Must have reasonable text content
             if text_length > 50 {
                 // Check if it's not navigation or ads
-                if let Some(class) = element.value().attr("class") {
+                if let Some(class) = el_data.attr("class") {
                     let class_lower = class.to_lowercase();
                     if class_lower.contains("nav")
                         || class_lower.contains("ad")
@@ -269,13 +290,16 @@ impl ReadabilityExtractor {
     fn calculate_quality_metrics(
         score: &ContentScore,
         content: &FormattedContent,
-        original_document: &Html,
+        original_document: &Document,
     ) -> QualityMetrics {
         // Basic readability score from content scoring
         let readability_score = (score.final_score * 100.0) as u32;
 
         // Estimate completeness by comparing extracted text to total text
-        let original_text = original_document.root_element().text().collect::<String>();
+        let original_text = original_document
+            .document_element()
+            .and_then(|el| original_document.text_content(el).ok().flatten())
+            .unwrap_or_default();
         let extracted_text = &content.content;
 
         let completeness = if !original_text.is_empty() {
@@ -316,7 +340,7 @@ impl ReadabilityExtractor {
 
     /// Quick extraction method with default options
     pub fn extract_quick(&mut self, html: &str, url: &str) -> Result<ExtractionResult> {
-        let document = Html::parse_document(html);
+        let document = Document::parse_html(html);
         let options = ExtractionOptions {
             base_url: url.to_string(),
             include_images: true,
@@ -342,7 +366,7 @@ impl ReadabilityExtractor {
             min_paragraph_count: 1,
         };
 
-        let document = Html::parse_document(html);
+        let document = Document::parse_html(html);
         let result = self.extract(&document, &options)?;
 
         if result.success {

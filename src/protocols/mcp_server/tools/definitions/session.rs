@@ -51,6 +51,14 @@ pub(crate) fn get_session_tool_definitions() -> Vec<Value> {
                     "focus_ref": {
                         "type": "string",
                         "description": "Only snapshot the subtree of this ref"
+                    },
+                    "diff": {
+                        "type": "boolean",
+                        "description": "Return only changes since the previous snapshot of the same page and scope (default false; falls back to full snapshot if no prior baseline exists)"
+                    },
+                    "include_boxes": {
+                        "type": "boolean",
+                        "description": "Include computed layout bounding boxes [box=x,y,w,h] and [offscreen] markers for elements (default false)"
                     }
                 }
             }
@@ -76,6 +84,10 @@ pub(crate) fn get_session_tool_definitions() -> Vec<Value> {
                     "height": {
                         "type": "integer",
                         "description": "Viewport height in px (default 800, 240-4000)"
+                    },
+                    "annotate_refs": {
+                        "type": "boolean",
+                        "description": "Overlay Set-of-Mark [eN] ref badges on interactive elements without modifying the DOM (default false)"
                     }
                 }
             }

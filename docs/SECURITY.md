@@ -1,420 +1,46 @@
-## Security Policy
+# Security Policy
 
-This document describes the security features and configuration options for the Thalora web browser.
+This document describes Thalora's current security model, configuration, and known trust boundaries (updated for the V8 `deno_web_page` runtime).
 
-## Security Model
+## Defense-in-Depth Layers
 
-Thalora is designed for AI model integration and automation. It implements defense-in-depth security with the following layers:
+### 1. Encrypted Credential Vault & Secret Isolation
+- **At rest:** AES-256-GCM authenticated encryption with Argon2id key derivation, per-credential random salt and nonce, and 128-bit authentication tags (`src/features/credential_vault/`).
+- **Master password:** Set `THALORA_MASTER_PASSWORD` (minimum 32 characters) for vault encryption/decryption.
+- **Page & agent isolation:** Credentials filled via `browser_fill_credential` are stored in a side table keyed by `NodeId` inside `PageDom` (`src/engine/browser/page_dom.rs`). They are merged only into the matching form's submission and are never serialized into HTML, accessibility trees, `browser_snapshot`, or `browser_eval` results.
 
-### 1. **Critical**: Encrypted Credential Storage (Priority 1 - FIXED)
+### 2. Page JavaScript Isolation (V8 via `deno_web_page`)
+- **Capability restriction by construction:** Page runtimes compose only web-platform extensions plus `deno_web_page`. No `Deno.*` namespace, Node compatibility layer, filesystem, env, FFI, subprocess, or raw listening-socket ops are registered in page isolates.
+- **Per-page resource limits:** Each top-level page runs in its own V8 isolate with a configurable heap limit (`THALORA_JS_HEAP_LIMIT_MB`, default 512 MiB) and a process-wide watchdog (`THALORA_JS_SCRIPT_TIMEOUT_MS`, default 10 s) that calls `terminate_execution()` on runaway scripts.
+- **Web security enforcement:** Content-Security-Policy (including nonces and SHA-256 hashes), Subresource Integrity (SRI), CORS, HSTS upgrades, `X-Content-Type-Options: nosniff`, mixed-content blocking, and origin-scoped `localStorage`.
+- **Known limitation (tracked for Phase 2):** The Brainwires `deno_v8` prebuilt archive currently builds with `v8_enable_sandbox` **off** (see `docs/A3_V8_DESIGN.md`). Until multi-process OS sandboxing (Seatbelt / Landlock + seccomp / AppContainer) lands in Phase 2, the OS process is the memory-safety boundary for untrusted page JS. Do not run untrusted pages in the same OS process as privileged host secrets.
 
-#### Issue (Before Fix)
-- Used XOR cipher with hardcoded key
-- All stored passwords could be decrypted in <1ms
-- No authentication or tampering detection
+### 3. SSRF Prevention
+- **Host & DNS enforcement:** Navigation and subresource fetches use `SsrfProtection` + `PublicOnlyResolver` (`src/engine/security/ssrf.rs`) and re-validate every HTTP redirect target.
+- **Page `fetch` / `WebSocket` enforcement:** `deno_web_page` enforces `denyAddresses` on loopback, RFC1918 private networks, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, and IPv6 ULA (`fc00::/7`).
+- **Loopback test hook:** Only debug builds or `--features test-hooks` honor `THALORA_ALLOW_LOOPBACK=1`, and only for loopback addresses.
 
-#### Fix (Current)
-- **AES-256-GCM** authenticated encryption
-- **Argon2id** key derivation (resistant to GPU attacks)
-- Random salt per password (prevents rainbow tables)
-- Random nonce per encryption (prevents pattern analysis)
-- 128-bit authentication tag (detects tampering)
+### 4. HTTP MCP Transport Hardening (`--transport http`)
+- **Loopback by default:** `thalora server --transport http` binds `127.0.0.1:8080` by default.
+- **Fail-closed remote binds:** Binding a non-loopback address (such as `0.0.0.0`) refuses to start unless a bearer token (`--auth-token` / `THALORA_MCP_TOKEN`, minimum 16 characters) is configured, or `--allow-insecure-remote` / `THALORA_ALLOW_INSECURE_HTTP=1` is explicitly passed for a trusted private network.
+- **DNS-rebinding & CSRF protection:** Loopback servers validate the `Host` header against loopback addresses and reject cross-origin browser `Origin` headers with `403 Forbidden`. Bearer tokens are verified in constant time (`Authorization: Bearer <token>`).
+- **Session lifecycle:** `DELETE /mcp` terminates sessions and shuts down their worker threads; concurrent sessions are capped (`THALORA_MAX_MCP_SESSIONS`, default 64).
 
-#### Configuration
-
-**Required**: Set a strong master password (minimum 32 characters):
-
-```bash
-export THALORA_MASTER_PASSWORD="your-strong-password-minimum-32-characters-long!"
-```
-
-**Security Requirements**:
-- Master password MUST be at least 32 characters
-- Password is required for all credential encryption/decryption
-- Credentials encrypted with old XOR format will NOT decrypt (must be re-entered)
-
-#### Migration from Legacy Format
-
-If you have credentials encrypted with the old XOR format:
-
-1. Delete old credential cache:
-   ```bash
-   rm -rf ~/.cache/thalora/ai_memory/
-   ```
-
-2. Set new master password:
-   ```bash
-   export THALORA_MASTER_PASSWORD="your-new-strong-password-32chars!"
-   ```
-
-3. Re-enter all credentials
-
-**Data Location**: `~/.cache/thalora/ai_memory/`
-
----
-
-### 2. **High**: JavaScript Execution Security (Priority 2 - FIXED)
-
-#### Issue (Before Fix)
-- Weak pattern matching (easily bypassed)
-- eval(), Function() constructor not blocked
-- No AST-based validation
-- 10MB code size limit (too large)
-
-#### Fix (Current)
-- **AST-based JavaScript validation** using SWC parser
-- **Hard blocks** (no feature flags, no overrides):
-  - `eval()` calls - BLOCKED
-  - `Function()` constructor - BLOCKED
-  - `setTimeout`/`setInterval` with strings - BLOCKED
-  - `__proto__` access - BLOCKED (prototype pollution)
-  - `constructor.constructor` - BLOCKED
-  - `with` statements - BLOCKED
-  - `import` statements - BLOCKED
-  - `document.write` - BLOCKED
-  - WebAssembly instantiation - BLOCKED
-
-#### Validation Examples
-
-**Blocked Code**:
-```javascript
-eval('alert(1)')                    // ❌ BLOCKED
-Function('return 1')()              // ❌ BLOCKED
-setTimeout('alert(1)', 1000)        // ❌ BLOCKED
-obj.__proto__ = {}                  // ❌ BLOCKED
-obj.constructor.constructor()       // ❌ BLOCKED
-with (obj) { x = 1; }              // ❌ BLOCKED
-import { foo } from 'bar'           // ❌ BLOCKED
-```
-
-**Allowed Code**:
-```javascript
-const x = 1 + 2;                    // ✅ ALLOWED
-function add(a, b) { return a + b; } // ✅ ALLOWED
-setTimeout(() => console.log('ok'), 1000) // ✅ ALLOWED
-const arr = [1, 2, 3].map(x => x * 2); // ✅ ALLOWED
-```
-
-**No Configuration Options**: JavaScript security is enforced by default with no way to disable it. This is intentional to prevent security bypass.
-
----
-
-### 3. **High**: Origin-Based Isolation (Priority 3 - FIXED)
-
-#### Issue (Before Fix)
-- No per-origin storage isolation
-- Site A could access Site B's localStorage
-- Credentials accessible cross-origin
-
-#### Fix (Current)
-- **Same-Origin Policy** enforced
-- localStorage/sessionStorage isolated per origin
-- Credentials stored per-origin
-- Origin validation for all storage access
-
-#### Origin Format
-
-```
-scheme://host:port
-```
-
-Examples:
-- `https://example.com` (port 443 implied)
-- `https://example.com:8080` (explicit port)
-- `http://localhost:3000`
-
-**Cross-Origin Access**: BLOCKED
-
-```javascript
-// Page: https://example.com
-localStorage.setItem('token', 'secret'); // ✅ Stored for example.com
-
-// Page: https://attacker.com
-localStorage.getItem('token'); // ❌ BLOCKED - Cannot access example.com's storage
-```
-
----
-
-### 4. **Medium**: SSRF Prevention (Priority 4 - FIXED)
-
-#### Issue (Before Fix)
-- Could access internal networks (localhost, 192.168.x.x, etc.)
-- No IP filtering
-- DNS rebinding possible
-
-#### Fix (Current)
-- **IP Range Blocking** (hard-coded, cannot be overridden)
-- **DNS Resolution** before request
-- **Scheme Whitelist** (http, https only)
-
-#### Blocked IP Ranges
-
-**IPv4**:
-- `127.0.0.0/8` - Localhost
-- `10.0.0.0/8` - Private
-- `172.16.0.0/12` - Private
-- `192.168.0.0/16` - Private
-- `169.254.0.0/16` - Link-local (AWS metadata)
-- `224.0.0.0/4` - Multicast
-
-**IPv6**:
-- `::1/128` - Localhost
-- `fc00::/7` - Unique local addresses
-- `fe80::/10` - Link-local
-
-#### Examples
-
-**Blocked Requests**:
-```bash
-http://localhost              # ❌ BLOCKED
-http://127.0.0.1             # ❌ BLOCKED
-http://192.168.1.1           # ❌ BLOCKED
-http://10.0.0.1              # ❌ BLOCKED
-http://169.254.169.254       # ❌ BLOCKED (AWS metadata)
-file:///etc/passwd           # ❌ BLOCKED (scheme not allowed)
-ftp://example.com            # ❌ BLOCKED (scheme not allowed)
-```
-
-**Allowed Requests**:
-```bash
-https://example.com          # ✅ ALLOWED (public IP)
-http://api.github.com        # ✅ ALLOWED (public IP)
-```
-
-**No Configuration Options**: SSRF protection is always enabled and cannot be disabled.
-
----
-
-### 5. **Low**: Additional Hardening (Priority 5 - IMPLEMENTED)
-
-#### WebRTC Security
-- **Default**: Disabled
-- **Reason**: Prevents IP address leaks
-- **Configuration**: None (hard-disabled)
-
-#### Service Worker Security
-- Scope restrictions enforced
-- Cannot intercept requests outside registered scope
-- Scripts validated before registration
-
-#### Path Security
-- Socket paths include random UUIDs (not predictable)
-- Proper file permissions (0600)
-- Temp directories created securely
-
-#### Security Headers
-The following headers are set automatically:
-- `Strict-Transport-Security: max-age=31536000`
-- `X-Content-Type-Options: nosniff`
-- `X-Frame-Options: SAMEORIGIN`
-- `Referrer-Policy: strict-origin-when-cross-origin`
-
-#### Mixed Content
-- HTTPS pages cannot load HTTP resources (hard block)
-
----
+### 5. Session VFS Isolation
+- Session VFS instances validate `session_id` against path traversal (`sanitize_session_id`), keep page state isolated from host state, and encrypt persisted session VFS files with a key derived from `THALORA_SESSION_SECRET`.
 
 ## Security Configuration Summary
 
-### Required Environment Variables
-
-```bash
-# REQUIRED: Master password for credential encryption
-export THALORA_MASTER_PASSWORD="your-strong-password-32-chars-minimum!"
-```
-
-### Optional Environment Variables
-
-**None** - All security features are hard-coded and cannot be disabled.
-
-### Logging
-
-Security events are logged to stderr:
-
-```bash
-# Enable security debug logging
-export RUST_LOG=thalora=debug
-```
-
-Example logs:
-```
-🔒 SECURITY: JavaScript validation failed: eval() is not allowed
-🔒 SECURITY: Access to 127.0.0.1 is blocked (private IP range)
-```
-
----
-
-## Threat Model
-
-### Protected Against
-
-✅ **Local Attackers**
-- Cannot decrypt stored credentials (AES-256-GCM)
-- Cannot execute arbitrary code (JavaScript validation)
-
-✅ **Network Attackers**
-- Cannot intercept HTTPS traffic (TLS enforced)
-- Cannot perform SSRF attacks (IP filtering)
-- Cannot bypass CORS (enforced)
-
-✅ **Malicious Websites**
-- Cannot steal cross-origin data (Same-Origin Policy)
-- Cannot execute dangerous JavaScript (AST validation)
-- Cannot access internal networks (SSRF prevention)
-
-✅ **Prototype Pollution**
-- `__proto__` access blocked
-- `constructor.constructor` blocked
-
-✅ **XSS Attacks**
-- `eval()` blocked
-- `document.write` blocked
-- CSP enforced
-
-### NOT Protected Against
-
-❌ **Compromised Master Password**
-- If attacker obtains `THALORA_MASTER_PASSWORD`, credentials can be decrypted
-- **Mitigation**: Use strong password (32+ chars), store securely
-
-❌ **Physical Access**
-- If attacker has root access to machine, they can extract master password from environment
-- **Mitigation**: Use OS-level security, encrypt home directory
-
-❌ **Malicious AI Models**
-- If AI model itself is compromised, it can abuse browser capabilities
-- **Mitigation**: Only use trusted AI models
-
----
+| Variable / Flag | Purpose |
+|---|---|
+| `THALORA_MASTER_PASSWORD` | Master password (32+ chars) for encrypted credential vault |
+| `THALORA_SESSION_SECRET` | Secret key material for encrypted session VFS persistence |
+| `THALORA_MCP_TOKEN` / `--auth-token` | Bearer token (16+ chars) for HTTP MCP `/mcp` endpoints |
+| `THALORA_ALLOW_INSECURE_HTTP` / `--allow-insecure-remote` | Explicit opt-in for unauthenticated non-loopback HTTP MCP (private networks only) |
+| `THALORA_JS=0` | Disable page JavaScript (static HTML mode) |
+| `THALORA_JS_SCRIPT_TIMEOUT_MS` | Per-call V8 watchdog timeout (default `10000`) |
+| `THALORA_JS_HEAP_LIMIT_MB` | Per-page V8 heap cap in MiB (default `512`) |
 
 ## Reporting Security Vulnerabilities
 
-If you discover a security vulnerability in Thalora, please report it to:
-
-**Email**: [security@brainwires.com](mailto:security@brainwires.com)
-
-**What to include**:
-1. Description of the vulnerability
-2. Steps to reproduce
-3. Potential impact
-4. Suggested fix (if any)
-
-**Response Time**: We aim to respond within 48 hours.
-
-**Disclosure Policy**: We follow responsible disclosure. Please allow us 90 days to fix the issue before public disclosure.
-
----
-
-## Security Audit History
-
-| Date       | Auditor           | Scope                | Findings               | Status   |
-|------------|-------------------|----------------------|------------------------|----------|
-| 2025-11-07 | Internal Security | Full codebase        | 10 Critical/High issues| **FIXED**|
-
----
-
-## Security Best Practices
-
-### For Users
-
-1. **Set a strong master password** (32+ characters, random)
-   ```bash
-   # Good
-   export THALORA_MASTER_PASSWORD="$(openssl rand -base64 32)"
-
-   # Bad
-   export THALORA_MASTER_PASSWORD="password123"  # Too weak!
-   ```
-
-2. **Protect your environment variables**
-   ```bash
-   # Add to ~/.bashrc or ~/.zshrc
-   export THALORA_MASTER_PASSWORD="your-strong-password"
-
-   # Set proper permissions
-   chmod 600 ~/.bashrc
-   ```
-
-3. **Use HTTPS** whenever possible
-
-4. **Regularly rotate master password** (every 90 days recommended)
-
-5. **Enable debug logging** to monitor security events
-   ```bash
-   export RUST_LOG=thalora=debug
-   ```
-
-### For Developers
-
-1. **Never disable security features** in production
-2. **Always validate user input**
-3. **Use secure defaults** (all security features enabled)
-4. **Log security events** for audit trail
-5. **Keep dependencies updated**
-6. **Run security tests** before each release:
-   ```bash
-   cargo test --test security_tests
-   ```
-
----
-
-## Compliance
-
-Thalora implements security controls aligned with:
-
-- **OWASP Top 10** (2021)
-  - A01: Broken Access Control ✅ FIXED
-  - A02: Cryptographic Failures ✅ FIXED
-  - A03: Injection ✅ FIXED (JavaScript validation)
-  - A07: Identification and Authentication Failures ✅ FIXED
-  - A10: Server-Side Request Forgery ✅ FIXED
-
-- **CWE Top 25** Most Dangerous Software Weaknesses
-  - CWE-79: Cross-site Scripting ✅ PROTECTED
-  - CWE-89: SQL Injection ✅ N/A (no SQL)
-  - CWE-798: Use of Hard-coded Credentials ✅ FIXED
-  - CWE-918: Server-Side Request Forgery ✅ FIXED
-
----
-
-## Version History
-
-### v0.2.0 (2025-11-07) - Security Hardening Release
-
-**Breaking Changes**:
-- Master password (32+ chars) now required
-- Legacy XOR-encrypted credentials will not decrypt
-- Dangerous JavaScript operations now blocked (no bypass)
-
-**Security Fixes**:
-- [CRITICAL] Replaced XOR with AES-256-GCM encryption
-- [HIGH] Implemented AST-based JavaScript validation
-- [HIGH] Added origin-based storage isolation
-- [MEDIUM] Implemented SSRF prevention
-- [LOW] Disabled WebRTC by default
-- [LOW] Randomized socket paths
-
-**New Security Features**:
-- Argon2id key derivation
-- Authenticated encryption with AES-256-GCM
-- Same-Origin Policy enforcement
-- IP range filtering
-- CSP enforcement
-- CORS validation
-- Security headers
-
-**Migration Guide**: See "Migration from Legacy Format" above.
-
----
-
-## Additional Resources
-
-- [OWASP Cheat Sheets](https://cheatsheetseries.owasp.org/)
-- [Rust Security Guidelines](https://anssi-fr.github.io/rust-guide/)
-- [Web Security Best Practices](https://developer.mozilla.org/en-US/docs/Web/Security)
-
----
-
-## License
-
-This security policy is part of the Thalora project and is licensed under the MIT License.
+Report security issues to **security@brainwires.com** with reproduction steps, impact, and any suggested fix. We aim to respond within 48 hours under a 90-day coordinated disclosure window.

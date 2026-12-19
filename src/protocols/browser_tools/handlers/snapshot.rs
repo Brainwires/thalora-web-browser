@@ -26,6 +26,14 @@ impl BrowserTools {
                 .get("interactive_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            diff: params
+                .get("diff")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            include_boxes: params
+                .get("include_boxes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         };
         let focus_ref = params
             .get("focus_ref")
@@ -44,10 +52,18 @@ impl BrowserTools {
                 match guard.snapshot(options, focus_ref.as_deref()) {
                     Ok(snapshot) => {
                         let url = guard.get_current_url();
+                        let mode = if snapshot.unchanged {
+                            " [diff: unchanged]"
+                        } else if snapshot.is_diff {
+                            " [diff]"
+                        } else {
+                            ""
+                        };
                         let header = format!(
-                            "url: {}\nrefs: {}{}\n",
+                            "url: {}\nrefs: {}{}{}\n",
                             url.as_deref().unwrap_or("about:blank"),
                             snapshot.ref_count,
+                            mode,
                             if snapshot.truncated {
                                 " (truncated)"
                             } else {
@@ -99,6 +115,10 @@ impl BrowserTools {
             height: dimension("height", defaults.height, 240, 4000),
             full_page: params
                 .get("full_page")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            annotate_refs: params
+                .get("annotate_refs")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         };
