@@ -7411,7 +7411,9 @@ dependencies = [
  "tempfile",
  "thalora-constants",
  "thalora-dom",
+ "thalora-net",
  "thalora-render",
+ "thalora-sandbox",
  "thalora-webrtc",
  "thiserror 1.0.69",
  "tiny-skia",
@@ -7445,6 +7447,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalora-net"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2 0.5.3",
+ "base64 0.22.1",
+ "chrono",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 1.0.69",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "thalora-render"
 version = "0.1.0"
 dependencies = [
@@ -7456,6 +7476,17 @@ dependencies = [
  "taffy",
  "thalora-dom",
  "tiny-skia",
+]
+
+[[package]]
+name = "thalora-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

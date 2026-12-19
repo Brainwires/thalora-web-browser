@@ -256,10 +256,12 @@ impl super::super::HeadlessWebBrowser {
     ///
     /// Returns whether any script ran.
     pub(crate) async fn load_page(&mut self, url: &str, html: &str, wait_for_js: bool) -> bool {
+        self.frames.clear();
         if !self.js_settings.enabled {
             self.page.load(Some(url.to_string()), html);
             self.page
                 .set_js_note("JavaScript is disabled for this browser (THALORA_JS=0)");
+            self.refresh_frames();
             return false;
         }
         if html.is_empty() {
@@ -268,6 +270,7 @@ impl super::super::HeadlessWebBrowser {
             return false;
         }
         if !self.page.load_with_js(url, html, &self.js_settings) {
+            self.refresh_frames();
             return false;
         }
         let budget = if wait_for_js {
@@ -275,7 +278,9 @@ impl super::super::HeadlessWebBrowser {
         } else {
             LOAD_IDLE_BUDGET
         };
-        self.run_page_scripts(url, budget).await
+        let ran = self.run_page_scripts(url, budget).await;
+        self.refresh_frames();
+        ran
     }
 
     /// Push non-HttpOnly cookies matching `page_url` from `self.cookie_store`

@@ -6,6 +6,7 @@ pub mod types;
 pub mod core;
 
 pub mod form_analyzer;
+pub mod frames;
 pub mod navigation;
 pub mod page_dom;
 // Page JavaScript on V8 (the Brainwires deno fork's page runtime)

@@ -867,7 +867,8 @@ impl super::HeadlessWebBrowser {
         let render_engine = &self.render_engine;
         let media = self.media_context();
         let refs = &mut self.snapshot_refs;
-        self.page
+        let mut snap = self
+            .page
             .with_doc(|doc| {
                 refs.enter_page(&page);
                 let root = match focus_node {
@@ -892,7 +893,21 @@ impl super::HeadlessWebBrowser {
                 };
                 build_snapshot_from_root(doc, root, refs, options, &live, layout.as_ref())
             })
-            .map_err(|e| anyhow::anyhow!(e))
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        // Include child `<iframe>` snapshots (with frame-scoped refs `f1:e1`)
+        // when taking a full-page (non-focused, non-diff) snapshot.
+        if focus_node.is_none() && !snap.is_diff {
+            if self.frames.frames().is_empty() {
+                self.refresh_frames();
+            }
+            let (frame_text, frame_refs) = self.frames.render_snapshots(options);
+            if !frame_text.is_empty() {
+                snap.text.push_str(&frame_text);
+                snap.ref_count += frame_refs;
+            }
+        }
+        Ok(snap)
     }
 
     /// Resolve a ref from [`snapshot`](Self::snapshot) to its live [`NodeId`].
@@ -903,8 +918,16 @@ impl super::HeadlessWebBrowser {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    /// Resolve a ref from [`snapshot`](Self::snapshot) to a CSS selector.
+    /// Resolve a ref from [`snapshot`](Self::snapshot) to a CSS selector
+    /// (supports both top-level `eN` and frame-scoped `f1:eN` refs).
     pub fn resolve_ref(&self, r: &str) -> anyhow::Result<String> {
+        if let Some((_frame_id, sel)) = self
+            .frames
+            .resolve_scoped_ref(r)
+            .map_err(|e| anyhow::anyhow!(e))?
+        {
+            return Ok(sel);
+        }
         let page = self.page.version_key();
         self.page
             .with_doc(|doc| self.snapshot_refs.resolve(&page, r, doc))

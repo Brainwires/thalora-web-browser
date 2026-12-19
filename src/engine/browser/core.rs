@@ -46,6 +46,8 @@ pub struct HeadlessWebBrowser {
     pub(super) nosniff: bool,
     /// Element refs issued by the last `snapshot()` of this page.
     pub(super) snapshot_refs: super::snapshot::RefTable,
+    /// Nested `<iframe>` child documents for the current page.
+    pub(super) frames: super::frames::FrameTree,
     /// Whether pages run JavaScript, and with which limits.
     pub(super) js_settings: super::page_js::JsSettings,
     /// Live DOM rendering engine (CSS Cascade 5, Taffy layout, DisplayList, rasterizer).
@@ -54,6 +56,14 @@ pub struct HeadlessWebBrowser {
     pub(super) viewport_width: f32,
     pub(super) viewport_height: f32,
     pub(super) dark_mode: bool,
+    /// Network request/response ring buffer for AX inspection and CDP.
+    pub(super) network_log: thalora_net::NetworkLog,
+    /// URL block/mock rules for ads, images, fonts, and deterministic testing.
+    pub(super) network_interceptor: thalora_net::NetworkInterceptor,
+    /// Safe download manager for `Content-Disposition: attachment` responses.
+    pub(super) download_manager: Option<thalora_net::DownloadManager>,
+    /// Active OS sandbox policy for page worker processes.
+    pub(super) sandbox_policy: thalora_sandbox::SandboxPolicy,
 }
 
 impl HeadlessWebBrowser {
@@ -120,11 +130,19 @@ impl HeadlessWebBrowser {
             referrer_policy: None,
             nosniff: false,
             snapshot_refs: Default::default(),
+            frames: super::frames::FrameTree::new(),
             js_settings: super::page_js::JsSettings::from_env(),
             render_engine: thalora_render::RenderEngine::new(),
             viewport_width: 1280.0,
             viewport_height: 800.0,
             dark_mode: false,
+            network_log: thalora_net::NetworkLog::new(),
+            network_interceptor: thalora_net::NetworkInterceptor::new(),
+            download_manager: thalora_net::DownloadManager::new(
+                std::env::temp_dir().join("thalora-downloads"),
+            )
+            .ok(),
+            sandbox_policy: thalora_sandbox::SandboxPolicy::page_worker(),
         };
 
         Rc::new(Mutex::new(browser))
@@ -276,6 +294,60 @@ impl HeadlessWebBrowser {
     /// Toggle `prefers-color-scheme: dark`.
     pub fn set_dark_mode(&mut self, dark: bool) {
         self.dark_mode = dark;
+    }
+
+    /// Access child `<iframe>` documents tracked for the current page.
+    pub fn frames(&self) -> &super::frames::FrameTree {
+        &self.frames
+    }
+
+    /// Mutable access to child `<iframe>` documents tracked for the current page.
+    pub fn frames_mut(&mut self) -> &mut super::frames::FrameTree {
+        &mut self.frames
+    }
+
+    /// Re-discover `<iframe>` elements from the current live document.
+    pub fn refresh_frames(&mut self) {
+        let base_url = self.get_current_url();
+        let frames = &mut self.frames;
+        self.page.with_doc(|doc| {
+            frames.discover_from_document(doc, base_url.as_deref());
+        });
+    }
+
+    /// Access captured network activity for this session.
+    pub fn network_log(&self) -> &thalora_net::NetworkLog {
+        &self.network_log
+    }
+
+    /// Mutable access to captured network activity.
+    pub fn network_log_mut(&mut self) -> &mut thalora_net::NetworkLog {
+        &mut self.network_log
+    }
+
+    /// Access URL block/mock interception rules.
+    pub fn network_interceptor(&self) -> &thalora_net::NetworkInterceptor {
+        &self.network_interceptor
+    }
+
+    /// Mutable access to URL block/mock interception rules.
+    pub fn network_interceptor_mut(&mut self) -> &mut thalora_net::NetworkInterceptor {
+        &mut self.network_interceptor
+    }
+
+    /// Access the download manager, if initialized.
+    pub fn download_manager(&self) -> Option<&thalora_net::DownloadManager> {
+        self.download_manager.as_ref()
+    }
+
+    /// Mutable access to the download manager.
+    pub fn download_manager_mut(&mut self) -> Option<&mut thalora_net::DownloadManager> {
+        self.download_manager.as_mut()
+    }
+
+    /// Active sandbox policy for isolated page workers.
+    pub fn sandbox_policy(&self) -> &thalora_sandbox::SandboxPolicy {
+        &self.sandbox_policy
     }
 
     /// Mutable access to the render engine (e.g. decoded image cache or scroll offsets).

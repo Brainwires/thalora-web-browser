@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/thalora-dom",
     "crates/thalora-render",
+    "crates/thalora-net",
+    "crates/thalora-sandbox",
     "crates/thalora-webrtc",
     "vfs",
     "shared/thalora-constants",
@@ -40,6 +42,8 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots", "gz
 # HTML parsing & rendering (100% live thalora-dom + thalora-render; no scraper/kuchikiki)
 thalora-dom = { path = "crates/thalora-dom" }
 thalora-render = { path = "crates/thalora-render" }
+thalora-net = { path = "crates/thalora-net" }
+thalora-sandbox = { path = "crates/thalora-sandbox" }
 
 # Page JavaScript: the Brainwires deno fork's V8 page runtime (ext/web_page,
 # branch thalora/web-page). Keep the rev in sync with scripts/deno-fork.rev
