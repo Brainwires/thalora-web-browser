@@ -7,7 +7,10 @@ use html5ever::{LocalName, Namespace, QualName, ns};
 
 use crate::mutation::MutationRecord;
 use crate::names::{self, NameContext};
-use crate::node::{Attr, ElementData, Node, NodeData, NodeType, QuirksMode};
+use crate::node::{
+    Attr, DirtyFlags, ElementData, ElementState, Node, NodeData, NodeType, QuirksMode,
+    ShadowRootMode,
+};
 use crate::{DomError, DomResult, NodeId};
 
 #[derive(Debug, Clone)]
@@ -80,6 +83,9 @@ impl Document {
             prev_sibling: None,
             next_sibling: None,
             host: None,
+            shadow_mode: None,
+            state: ElementState::EMPTY,
+            dirty: DirtyFlags::ALL_SELF,
             data,
         };
         if let Some(index) = self.free.pop() {
@@ -485,6 +491,316 @@ impl Document {
         Ok(false)
     }
 
+    /// Marks `index` dirty with `flags` and propagates subtree dirty flags up
+    /// the ancestor chain (crossing shadow boundaries to the shadow host).
+    pub(crate) fn mark_dirty_index(&mut self, index: u32, flags: DirtyFlags) {
+        self.node_mut(index).dirty.insert(flags);
+        let mut prop = DirtyFlags::CLEAN;
+        if flags.contains(DirtyFlags::STYLE) || flags.contains(DirtyFlags::SUBTREE_STYLE) {
+            prop.insert(DirtyFlags::SUBTREE_STYLE);
+        }
+        if flags.contains(DirtyFlags::LAYOUT) || flags.contains(DirtyFlags::SUBTREE_LAYOUT) {
+            prop.insert(DirtyFlags::SUBTREE_LAYOUT);
+        }
+        if prop.is_clean() {
+            return;
+        }
+        let mut cur = self.composed_parent_index(index);
+        while let Some(p) = cur {
+            let pnode = self.node_mut(p);
+            if pnode.dirty.contains(prop) {
+                break;
+            }
+            pnode.dirty.insert(prop);
+            cur = self.composed_parent_index(p);
+        }
+    }
+
+    pub(crate) fn composed_parent_index(&self, i: u32) -> Option<u32> {
+        let n = self.node(i);
+        if let Some(p) = n.parent {
+            Some(p)
+        } else if n.shadow_mode.is_some() {
+            n.host
+        } else {
+            None
+        }
+    }
+
+    /// Whether `i` is connected to the document tree, including through open or
+    /// closed shadow roots (`isConnected` per DOM Standard).
+    pub(crate) fn is_shadow_including_connected_index(&self, mut i: u32) -> bool {
+        loop {
+            if i == self.root {
+                return true;
+            }
+            let Some(next) = self.composed_parent_index(i) else {
+                return false;
+            };
+            i = next;
+        }
+    }
+
+    /// Whether `id` is connected to the document tree, crossing shadow boundaries.
+    pub fn is_shadow_including_connected(&self, id: NodeId) -> DomResult<bool> {
+        Ok(self.is_shadow_including_connected_index(self.check(id)?))
+    }
+
+    // ----- shadow DOM ----------------------------------------------------------
+
+    /// Attaches a shadow root to `host` with the given `mode`.
+    ///
+    /// Per the DOM Standard, only custom elements (names containing `-`) and
+    /// standard attachable HTML elements may host a shadow root, and an element
+    /// may only have one shadow root.
+    pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> DomResult<NodeId> {
+        let h = self.check_element(host)?;
+        let (is_html, local, already) = {
+            let e = self.element(h).expect("checked element");
+            (
+                e.is_html(),
+                e.name.local.to_string(),
+                e.shadow_root.is_some(),
+            )
+        };
+        if already {
+            return Err(DomError::NotSupported);
+        }
+        let valid_host = is_html
+            && (local.contains('-')
+                || matches!(
+                    local.as_str(),
+                    "article"
+                        | "aside"
+                        | "blockquote"
+                        | "body"
+                        | "div"
+                        | "footer"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "header"
+                        | "main"
+                        | "nav"
+                        | "p"
+                        | "section"
+                        | "span"
+                ));
+        if !valid_host {
+            return Err(DomError::NotSupported);
+        }
+        let shadow = self.alloc(NodeData::DocumentFragment);
+        {
+            let s = self.node_mut(shadow);
+            s.host = Some(h);
+            s.shadow_mode = Some(mode);
+        }
+        if let NodeData::Element(e) = &mut self.node_mut(h).data {
+            e.shadow_root = Some(shadow);
+        }
+        self.mark_dirty_index(h, DirtyFlags::ALL_SELF);
+        Ok(self.id_of(shadow))
+    }
+
+    /// The shadow root attached to `host`, if any (regardless of mode).
+    pub fn shadow_root(&self, host: NodeId) -> DomResult<Option<NodeId>> {
+        let e = self.element_data(host)?;
+        Ok(self.opt_id(e.shadow_root))
+    }
+
+    /// The shadow root mode if `id` is a shadow root, otherwise `None`.
+    pub fn shadow_mode(&self, id: NodeId) -> DomResult<Option<ShadowRootMode>> {
+        let i = self.check(id)?;
+        Ok(self.node(i).shadow_mode)
+    }
+
+    /// The host element of a shadow root, or `None` if `id` is not a shadow root.
+    pub fn shadow_host(&self, id: NodeId) -> DomResult<Option<NodeId>> {
+        let i = self.check(id)?;
+        let n = self.node(i);
+        Ok(if n.shadow_mode.is_some() {
+            self.opt_id(n.host)
+        } else {
+            None
+        })
+    }
+
+    /// Whether `id` is a shadow root node.
+    pub fn is_shadow_root(&self, id: NodeId) -> bool {
+        self.check(id)
+            .ok()
+            .is_some_and(|i| self.node(i).shadow_mode.is_some())
+    }
+
+    /// Light-DOM children assigned to `<slot>` element `slot` inside a shadow tree.
+    pub fn assigned_slot_nodes(&self, slot: NodeId) -> DomResult<Vec<NodeId>> {
+        let s = self.check_element(slot)?;
+        if !self.element(s).is_some_and(|e| e.is_html_named("slot")) {
+            return Ok(Vec::new());
+        }
+        let slot_name = self
+            .element(s)
+            .and_then(|e| e.attr("name"))
+            .unwrap_or("")
+            .to_string();
+        let root = self.root_of_index(s);
+        let root_node = self.node(root);
+        let Some(host) = root_node.host.filter(|_| root_node.shadow_mode.is_some()) else {
+            return Ok(Vec::new());
+        };
+        let mut assigned = Vec::new();
+        for child in self.child_indices(host) {
+            let child_slot = match &self.node(child).data {
+                NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                NodeData::Text(_) => "",
+                _ => continue,
+            };
+            if child_slot == slot_name {
+                assigned.push(self.id_of(child));
+            }
+        }
+        Ok(assigned)
+    }
+
+    /// Composed (flat-tree) children of `id`:
+    /// - If `id` is a shadow host, yields the shadow root's children.
+    /// - If `id` is a `<slot>` inside a shadow tree, yields its assigned light-DOM
+    ///   nodes (or its own fallback children if none are assigned).
+    /// - Otherwise yields `id`'s ordinary children.
+    pub fn composed_children(&self, id: NodeId) -> DomResult<Vec<NodeId>> {
+        let i = self.check(id)?;
+        if let Some(el) = self.element(i) {
+            if let Some(sr) = el.shadow_root {
+                return Ok(self
+                    .child_indices(sr)
+                    .into_iter()
+                    .map(|c| self.id_of(c))
+                    .collect());
+            }
+            if el.is_html_named("slot") {
+                let assigned = self.assigned_slot_nodes(id)?;
+                if !assigned.is_empty() {
+                    return Ok(assigned);
+                }
+            }
+        }
+        Ok(self
+            .child_indices(i)
+            .into_iter()
+            .map(|c| self.id_of(c))
+            .collect())
+    }
+
+    // ----- live interaction / form state & dirty invalidation ------------------
+
+    /// Current live [`ElementState`] flags for `id`.
+    pub fn element_state(&self, id: NodeId) -> DomResult<ElementState> {
+        let i = self.check(id)?;
+        Ok(self.node(i).state)
+    }
+
+    /// Updates live [`ElementState`] flags on `id`, maintaining `:focus-within`
+    /// on ancestors and marking affected nodes dirty for incremental restyle.
+    pub fn set_element_state(&mut self, id: NodeId, state: ElementState) -> DomResult<()> {
+        let i = self.check(id)?;
+        let old = self.node(i).state;
+        if old == state {
+            return Ok(());
+        }
+        self.node_mut(i).state = state;
+        self.mark_dirty_index(i, DirtyFlags::ALL_SELF);
+
+        // Maintain FOCUS_WITHIN along the composed ancestor chain whenever FOCUS changes
+        if old.contains(ElementState::FOCUS) != state.contains(ElementState::FOCUS) {
+            let focused = state.contains(ElementState::FOCUS);
+            let mut cur = Some(i);
+            while let Some(n) = cur {
+                self.node_mut(n)
+                    .state
+                    .set(ElementState::FOCUS_WITHIN, focused);
+                self.mark_dirty_index(n, DirtyFlags::STYLE);
+                cur = self.composed_parent_index(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// Current [`DirtyFlags`] for `id`.
+    pub fn dirty_flags(&self, id: NodeId) -> DomResult<DirtyFlags> {
+        let i = self.check(id)?;
+        Ok(self.node(i).dirty)
+    }
+
+    /// Explicitly marks `id` dirty with `flags` and propagates subtree flags.
+    pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> DomResult<()> {
+        let i = self.check(id)?;
+        self.mark_dirty_index(i, flags);
+        Ok(())
+    }
+
+    /// Clears dirty flags across `root` and all its descendants (including shadow trees).
+    pub fn clear_dirty_subtree(&mut self, root: NodeId) -> DomResult<()> {
+        let r = self.check(root)?;
+        let mut stack = vec![r];
+        while let Some(top) = stack.pop() {
+            self.node_mut(top).dirty.clear();
+            if let Some(sr) = self.element(top).and_then(|e| e.shadow_root) {
+                stack.push(sr);
+            }
+            for child in self.child_indices(top) {
+                stack.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the document root has any pending style, layout, or paint work.
+    pub fn has_dirty_nodes(&self) -> bool {
+        !self.node(self.root).dirty.is_clean()
+    }
+
+    /// `Node.normalize()`: removes empty text nodes and merges adjacent text
+    /// nodes throughout the subtree rooted at `root`.
+    pub fn normalize(&mut self, root: NodeId) -> DomResult<()> {
+        let r = self.check(root)?;
+        let mut stack = vec![r];
+        while let Some(parent) = stack.pop() {
+            let children = self.child_indices(parent);
+            let mut prev_text: Option<u32> = None;
+            for child in children {
+                match &self.node(child).data {
+                    NodeData::Text(s) => {
+                        if s.is_empty() {
+                            self.remove_node(child, false);
+                            continue;
+                        }
+                        if let Some(prev) = prev_text {
+                            let suffix = s.clone();
+                            let prev_id = self.id_of(prev);
+                            let mut merged = match &self.node(prev).data {
+                                NodeData::Text(t) => t.clone(),
+                                _ => String::new(),
+                            };
+                            merged.push_str(&suffix);
+                            self.set_data(prev_id, &merged)?;
+                            self.remove_node(child, false);
+                        } else {
+                            prev_text = Some(child);
+                        }
+                    }
+                    _ => {
+                        prev_text = None;
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The template contents fragment of an HTML `<template>`, `None` for
     /// other elements.
     pub fn template_contents(&self, id: NodeId) -> DomResult<Option<NodeId>> {
@@ -879,6 +1195,7 @@ impl Document {
             self.index_subtree(node, false);
         }
         self.unlink(node);
+        self.mark_dirty_index(parent, DirtyFlags::ALL_SELF);
         if !suppress_observers {
             self.queue(|d| {
                 MutationRecord::child_list(
@@ -942,7 +1259,9 @@ impl Document {
             if connected {
                 self.index_subtree(n, true);
             }
+            self.mark_dirty_index(n, DirtyFlags::ALL_SELF);
         }
+        self.mark_dirty_index(parent, DirtyFlags::ALL_SELF);
         if !suppress_observers {
             self.queue(|d| {
                 MutationRecord::child_list(
@@ -1089,6 +1408,7 @@ impl Document {
             _ => return Err(DomError::InvalidNodeType),
         };
         let old = std::mem::replace(slot, data.to_string());
+        self.mark_dirty_index(i, DirtyFlags::ALL_SELF);
         self.queue(|d| MutationRecord::character_data(d.id_of(i), old));
         Ok(())
     }
@@ -1139,6 +1459,7 @@ impl Document {
         old: Option<String>,
         new: Option<&str>,
     ) {
+        self.mark_dirty_index(element, DirtyFlags::ALL_SELF);
         self.queue(|d| {
             MutationRecord::attribute(d.id_of(element), &name.local, &name.ns, old.clone())
         });
@@ -1371,8 +1692,13 @@ impl Document {
         let mut stack = vec![r];
         while let Some(top) = stack.pop() {
             for n in self.inclusive_subtree(top) {
-                if let Some(c) = self.element(n).and_then(|e| e.template_contents) {
-                    stack.push(c);
+                if let Some(el) = self.element(n) {
+                    if let Some(c) = el.template_contents {
+                        stack.push(c);
+                    }
+                    if let Some(sr) = el.shadow_root {
+                        stack.push(sr);
+                    }
                 }
                 let slot = &mut self.slots[n as usize];
                 slot.node = None;

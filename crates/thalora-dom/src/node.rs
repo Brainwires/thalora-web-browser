@@ -131,6 +131,134 @@ pub(crate) fn qualified_name_eq(name: &QualName, qualified: &str) -> bool {
     }
 }
 
+/// Mode of a [`ShadowRoot`](crate::Document::attach_shadow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShadowRootMode {
+    /// Accessible from JavaScript via `element.shadowRoot`.
+    Open,
+    /// Hidden from `element.shadowRoot` (returns `null`).
+    Closed,
+}
+
+/// Live interaction and form-control state bitflags for an element, matched by
+/// CSS pseudo-classes (`:hover`, `:focus`, `:checked`, `:disabled`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ElementState(u16);
+
+impl ElementState {
+    /// No active states.
+    pub const EMPTY: Self = Self(0);
+    /// Pointer is hovering over the element (`:hover`).
+    pub const HOVER: Self = Self(1 << 0);
+    /// Element is currently activated (`:active`).
+    pub const ACTIVE: Self = Self(1 << 1);
+    /// Element currently has keyboard/input focus (`:focus`).
+    pub const FOCUS: Self = Self(1 << 2);
+    /// Element should render a visible focus indicator (`:focus-visible`).
+    pub const FOCUS_VISIBLE: Self = Self(1 << 3);
+    /// Element or one of its descendants has focus (`:focus-within`).
+    pub const FOCUS_WITHIN: Self = Self(1 << 4);
+    /// Element matches the current URL fragment (`:target`).
+    pub const TARGET: Self = Self(1 << 5);
+    /// Live checked/selected state (`:checked`).
+    pub const CHECKED: Self = Self(1 << 6);
+    /// Live checkedness has been explicitly set (overrides static markup).
+    pub const CHECKED_OVERRIDDEN: Self = Self(1 << 7);
+    /// Indeterminate checkbox/progress state (`:indeterminate`).
+    pub const INDETERMINATE: Self = Self(1 << 8);
+    /// Live disabled state (`:disabled`).
+    pub const DISABLED: Self = Self(1 << 9);
+    /// Live validation valid state (`:valid`).
+    pub const VALID: Self = Self(1 << 10);
+    /// Live validation invalid state (`:invalid`).
+    pub const INVALID: Self = Self(1 << 11);
+    /// Control is showing its placeholder (`:placeholder-shown`).
+    pub const PLACEHOLDER_SHOWN: Self = Self(1 << 12);
+    /// Link has been visited (`:visited`).
+    pub const VISITED: Self = Self(1 << 13);
+
+    /// Raw bitmask representation.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Construct from raw bits.
+    pub const fn from_bits_truncate(bits: u16) -> Self {
+        Self(bits & ((1 << 14) - 1))
+    }
+
+    /// True if all bits in `other` are set.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the union of `self` and `other`.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `self` with all bits in `other` cleared.
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Sets or clears `flag` in place.
+    pub fn set(&mut self, flag: Self, value: bool) {
+        if value {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
+/// Per-node invalidation flags set automatically on DOM mutations and cleared
+/// by the renderer after incremental style/layout/paint passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DirtyFlags(u8);
+
+impl DirtyFlags {
+    /// Clean: no style, layout, or paint work pending.
+    pub const CLEAN: Self = Self(0);
+    /// Computed style for this node must be recomputed.
+    pub const STYLE: Self = Self(1 << 0);
+    /// Layout box for this node must be recomputed.
+    pub const LAYOUT: Self = Self(1 << 1);
+    /// Display-list commands for this node must be re-emitted.
+    pub const PAINT: Self = Self(1 << 2);
+    /// At least one descendant needs style recomputation.
+    pub const SUBTREE_STYLE: Self = Self(1 << 3);
+    /// At least one descendant needs layout recomputation.
+    pub const SUBTREE_LAYOUT: Self = Self(1 << 4);
+    /// Style, layout, and paint are all dirty on this node.
+    pub const ALL_SELF: Self = Self(Self::STYLE.0 | Self::LAYOUT.0 | Self::PAINT.0);
+
+    /// True if no dirty bits are set.
+    pub const fn is_clean(self) -> bool {
+        self.0 == 0
+    }
+
+    /// True if all bits in `other` are set.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the union of `self` and `other`.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Inserts `other` into `self` in place.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Clears all bits.
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// Data of an element node.
 #[derive(Debug, Clone)]
 pub struct ElementData {
@@ -138,6 +266,8 @@ pub struct ElementData {
     pub(crate) attrs: Vec<Attr>,
     /// For `<template>` (HTML namespace): the index of its contents fragment.
     pub(crate) template_contents: Option<u32>,
+    /// Attached shadow root fragment index, if any.
+    pub(crate) shadow_root: Option<u32>,
 }
 
 impl ElementData {
@@ -146,6 +276,7 @@ impl ElementData {
             name,
             attrs,
             template_contents: None,
+            shadow_root: None,
         }
     }
 
@@ -300,7 +431,13 @@ pub(crate) struct Node {
     pub(crate) last_child: Option<u32>,
     pub(crate) prev_sibling: Option<u32>,
     pub(crate) next_sibling: Option<u32>,
-    /// For a template contents fragment: its template element.
+    /// For a template contents fragment or shadow root: its host element.
     pub(crate) host: Option<u32>,
+    /// When `Some`, this `DocumentFragment` is a shadow root of `host`.
+    pub(crate) shadow_mode: Option<ShadowRootMode>,
+    /// Live interaction / form-control pseudo-class state.
+    pub(crate) state: ElementState,
+    /// Invalidation flags for incremental style / layout / paint.
+    pub(crate) dirty: DirtyFlags,
     pub(crate) data: NodeData,
 }
